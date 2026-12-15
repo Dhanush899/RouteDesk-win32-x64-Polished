@@ -1,0 +1,5 @@
+{
+  "name": "routedesk-desktop",
+  "productName": "RouteDesk",
+  "main": "electron/main.cjs"
+}
