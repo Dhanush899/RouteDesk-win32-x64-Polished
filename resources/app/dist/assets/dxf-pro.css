@@ -25,3 +25,16 @@
 .dxfpro-sep{opacity:.5}
 .dxfpro-warn{color:#a15c00;font-weight:600}
 .theme-dark .dxfpro-warn{color:#f2b34c}
+
+.dxfpro-bar{position:absolute;background:rgba(120,140,155,.14);z-index:3}
+.dxfpro-bar-h{left:0;right:14px;bottom:0;height:14px;border-top:1px solid #d5dce2}
+.dxfpro-bar-v{top:0;right:0;bottom:14px;width:14px;border-left:1px solid #d5dce2}
+.dxfpro-thumb{position:absolute;left:0;top:0;border-radius:7px;background:rgba(95,115,132,.55);cursor:pointer}
+.dxfpro-bar-h .dxfpro-thumb{height:8px;margin-top:3px;min-width:26px}
+.dxfpro-bar-v .dxfpro-thumb{width:8px;margin-left:3px;min-height:26px}
+.dxfpro-thumb:hover{background:rgba(75,100,122,.8)}
+.theme-dark .dxfpro-bar{background:rgba(160,180,195,.12);border-color:#344351}
+.theme-dark .dxfpro-thumb{background:rgba(160,185,205,.5)}
+.dxfpro-hud{bottom:24px !important}
+.dxfpro-tools{right:26px !important}
+.dxfpro-panel{right:26px !important}

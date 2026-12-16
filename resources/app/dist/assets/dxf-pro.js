@@ -287,7 +287,7 @@
       if (i === undefined) {
         const rec = layerTable[name] || {};
         const color = Number.isFinite(rec.color) ? rec.color : 0xffffff;
-        i = layers.push({ name, color, off: rec.visible === false || rec.frozen === true, count: 0 }) - 1;
+        i = layers.push({ name, color, off: false, wasOff: rec.visible === false || rec.frozen === true, count: 0 }) - 1;
         layerIndex.set(name, i);
       }
       return i;
@@ -502,6 +502,18 @@
       });
     }
 
+    /* a layer of its own for the N tags, e.g. (N-124), so they can be switched on and off like the S TAG layer */
+    {
+      const nRe = /^\(?\s*N\s*-\s*\d+[A-Za-z]?\s*\)?$/i;
+      let ni = -1;
+      for (const t of texts) {
+        if (!t.lines.length || !t.lines.every(l => nRe.test(String(l).trim()))) continue;
+        if (ni < 0) ni = layers.push({ name: 'N TAGS', color: layers[t.li] ? layers[t.li].color : 0xff00aa, off: false, count: 0 }) - 1;
+        if (layers[t.li]) layers[t.li].count = Math.max(0, layers[t.li].count - 1);
+        t.li = ni; layers[ni].count++;
+      }
+    }
+
     /* first view: when the drawing has route tags, frame the area they cover (title blocks and borders sit outside it) */
     let viewBounds = bounds;
     if (tags.length >= 5) {
@@ -677,6 +689,40 @@
 
     const schedule = () => { if (!E.raf) E.raf = requestAnimationFrame(() => { E.raf = 0; draw(); }); };
 
+    const bars = useRef({});
+    const extent = () => {
+      const b = pr.current.scene.bounds, w = b.maxX - b.minX, hgt = b.maxY - b.minY, v = E.view;
+      const vw = E.w / v.scale, vh = E.h / v.scale;
+      const vx0 = v.cx - vw / 2, vy1 = v.cy + vh / 2;
+      return { x0: Math.min(b.minX - w * .25, vx0), x1: Math.max(b.maxX + w * .25, vx0 + vw), y0: Math.min(b.minY - hgt * .25, vy1 - vh), y1: Math.max(b.maxY + hgt * .25, vy1), vw, vh, vx0, vy1 };
+    };
+    const updateBars = () => {
+      const B = bars.current; if (!B.ht || !E.w) return;
+      const x = extent(), tl = Math.max(20, E.w - 14), vl = Math.max(20, E.h - 14);
+      const hl = Math.max(26, Math.min(tl, tl * x.vw / (x.x1 - x.x0))), hp = Math.max(0, Math.min(tl - hl, (x.vx0 - x.x0) / (x.x1 - x.x0) * tl));
+      const vtl = Math.max(26, Math.min(vl, vl * x.vh / (x.y1 - x.y0))), vp = Math.max(0, Math.min(vl - vtl, (x.y1 - x.vy1) / (x.y1 - x.y0) * vl));
+      B.ht.style.width = hl + 'px'; B.ht.style.transform = 'translateX(' + hp + 'px)';
+      B.vt.style.height = vtl + 'px'; B.vt.style.transform = 'translateY(' + vp + 'px)';
+    };
+    const barDown = (axis, thumb) => ev => {
+      ev.preventDefault(); ev.stopPropagation(); E.zt = null;
+      const el = ev.currentTarget, x = extent(), c0 = { cx: E.view.cx, cy: E.view.cy }, p0 = axis === 'h' ? ev.clientX : ev.clientY;
+      const tl = axis === 'h' ? Math.max(20, E.w - 14) : Math.max(20, E.h - 14);
+      if (!thumb) {                                  // click on the track: jump there
+        const r = el.getBoundingClientRect(), f = axis === 'h' ? (ev.clientX - r.left) / r.width : (ev.clientY - r.top) / r.height;
+        if (axis === 'h') E.view = { ...E.view, cx: x.x0 + f * (x.x1 - x.x0) }; else E.view = { ...E.view, cy: x.y1 - f * (x.y1 - x.y0) };
+        report(); schedule(); return;
+      }
+      el.setPointerCapture(ev.pointerId);
+      const move = e => {
+        const d = (axis === 'h' ? e.clientX : e.clientY) - p0;
+        if (axis === 'h') E.view = { ...E.view, cx: c0.cx + d / tl * (x.x1 - x.x0) }; else E.view = { ...E.view, cy: c0.cy - d / tl * (x.y1 - x.y0) };
+        report(); schedule();
+      };
+      const up = () => { el.removeEventListener('pointermove', move); el.removeEventListener('pointerup', up); el.removeEventListener('pointercancel', up); };
+      el.addEventListener('pointermove', move); el.addEventListener('pointerup', up); el.addEventListener('pointercancel', up);
+    };
+
     const fitTo = full => {
       E.zt = null;
       const cur = pr.current.scene, b = full ? cur.fullBounds : (cur.viewBounds || cur.bounds);
@@ -737,6 +783,7 @@
       const bg = dark ? '#111b24' : '#ffffff';
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
+      updateBars();
       ctx.lineJoin = 'round'; ctx.lineCap = 'butt';
       const hid = o.hidden;
 
@@ -948,9 +995,13 @@
 
     return h('div', { ref: wrapRef, className: 'dxfpro-root', onPointerDown: stop, onWheel: stop },
       h('canvas', { ref: cvRef, className: 'dxfpro-canvas', tabIndex: 0, 'aria-label': 'DXF drawing' }),
+      h('div', { className: 'dxfpro-bar dxfpro-bar-h', onPointerDown: barDown('h', false), title: 'Scroll left / right' },
+        h('div', { className: 'dxfpro-thumb', ref: el => { bars.current.ht = el; }, onPointerDown: barDown('h', true) })),
+      h('div', { className: 'dxfpro-bar dxfpro-bar-v', onPointerDown: barDown('v', false), title: 'Scroll up / down' },
+        h('div', { className: 'dxfpro-thumb', ref: el => { bars.current.vt = el; }, onPointerDown: barDown('v', true) })),
       h('div', { className: 'dxfpro-tools', onPointerDown: stop, onClick: stop },
-        btn('+', 'Zoom in (+)', () => zoomAt(E.w / 2, E.h / 2, 1.4)),
-        btn('−', 'Zoom out (-)', () => zoomAt(E.w / 2, E.h / 2, 1 / 1.4)),
+        btn('+', 'Zoom in (+)', () => easeZoom(E.w / 2, E.h / 2, 1.25)),
+        btn('−', 'Zoom out (-)', () => easeZoom(E.w / 2, E.h / 2, 0.8)),
         btn('Fit', 'Fit drawing to window (0)', () => fitTo(false)),
         btn('All', 'Zoom to everything, including far-away objects', () => fitTo(true)),
         btn('Text', 'Show or hide text', () => setShowText(v => !v), showText),
