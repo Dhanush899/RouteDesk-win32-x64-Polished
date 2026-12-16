@@ -540,9 +540,20 @@
 
   /* ------------------------------------------------------------------ track centrelines from filled bands */
   function bandCentreline(loop) {
+    const shoe = pp => { let a = 0, pr = 0; for (let i = 0; i < pp.length; i++) { const x = pp[i], y = pp[(i + 1) % pp.length]; a += x[0] * y[1] - y[0] * x[1]; pr += Math.hypot(y[0] - x[0], y[1] - x[1]); } return [Math.abs(a) / 2, pr]; };
+    const [a0, p0] = shoe(loop); if (!(a0 > 0) || !(p0 > 0)) return null;
+    const w0 = 2 * a0 / p0;
+    // drop repeated points and vertices that lie on a straight run (a cap or side split in two pieces)
     let p = [];
-    for (const q of loop) { const l = p[p.length - 1]; if (!l || Math.hypot(q[0] - l[0], q[1] - l[1]) > 1e-9) p.push(q); }
-    if (p.length > 2 && Math.hypot(p[0][0] - p[p.length - 1][0], p[0][1] - p[p.length - 1][1]) < 1e-9) p.pop();
+    for (const q of loop) { const l = p[p.length - 1]; if (!l || Math.hypot(q[0] - l[0], q[1] - l[1]) > .01 * w0) p.push(q); }
+    if (p.length > 2 && Math.hypot(p[0][0] - p[p.length - 1][0], p[0][1] - p[p.length - 1][1]) <= .01 * w0) p.pop();
+    for (let again = true; again && p.length > 4;) {
+      again = false;
+      for (let i = 0; i < p.length && p.length > 4; i++) {
+        const a = p[(i - 1 + p.length) % p.length], b = p[i], c = p[(i + 1) % p.length], dx = c[0] - a[0], dy = c[1] - a[1], l = Math.hypot(dx, dy);
+        if (l > 0 && Math.abs((b[0] - a[0]) * dy - (b[1] - a[1]) * dx) / l < .01 * w0) { p.splice(i, 1); i--; again = true; }
+      }
+    }
     const n = p.length; if (n < 4) return null;
     let area = 0, per = 0; const len = new Array(n);
     for (let i = 0; i < n; i++) { const a = p[i], b = p[(i + 1) % n]; area += a[0] * b[1] - b[0] * a[1]; len[i] = Math.hypot(b[0] - a[0], b[1] - a[1]); per += len[i]; }
@@ -588,18 +599,23 @@
     const segs = []; bands.forEach((b, bi) => { for (let k = 1; k < b.pts.length; k++) segs.push([b.pts[k - 1], b.pts[k], bi]); });
     if (segs.length > 150000) return out;
     for (let bi = 0; bi < bands.length; bi++) {
-      const b = bands[bi], reach = b.w * 1.3;
-      for (const e of [b.pts[0], b.pts[b.pts.length - 1]]) {
+      const b = bands[bi], side = b.w * 1.3, gap = b.w * 3.4, P = b.pts, m = P.length;
+      const ends = [[P[0], P[1]], [P[m - 1], P[m - 2]]];
+      for (const [e, inner] of ends) {
+        let dx0 = e[0] - inner[0], dy0 = e[1] - inner[1]; const dl = Math.hypot(dx0, dy0) || 1; dx0 /= dl; dy0 /= dl;
         let bd = Infinity, bq = null, touch = false;
         for (const s of segs) {
+          if (s[2] === bi) continue;
           const dx = s[1][0] - s[0][0], dy = s[1][1] - s[0][1], l2 = dx * dx + dy * dy || 1e-12;
           let u = ((e[0] - s[0][0]) * dx + (e[1] - s[0][1]) * dy) / l2; u = Math.max(0, Math.min(1, u));
           const q = [s[0][0] + dx * u, s[0][1] + dy * u], d = Math.hypot(e[0] - q[0], e[1] - q[1]);
-          if (s[2] === bi) continue;
-          if (d < b.w * .05) { touch = true; break; }
-          if (d < bd) { bd = d; bq = q; }
+          if (d < b.w * .25) { touch = true; break; }
+          if (d > gap || d >= bd) continue;
+          // a link onto the side of another band (turnout) may come from any direction; a link across a gap must continue the track
+          const ahead = ((q[0] - e[0]) * dx0 + (q[1] - e[1]) * dy0) / d;
+          if (d <= side || ahead >= Math.cos(80 * Math.PI / 180)) { bd = d; bq = q; }
         }
-        if (!touch && bq && bd <= reach) out.push({ pts: [e, bq], li: b.li });
+        if (!touch && bq) out.push({ pts: [e, bq], li: b.li });
       }
     }
     return out;
@@ -662,6 +678,7 @@
     const schedule = () => { if (!E.raf) E.raf = requestAnimationFrame(() => { E.raf = 0; draw(); }); };
 
     const fitTo = full => {
+      E.zt = null;
       const cur = pr.current.scene, b = full ? cur.fullBounds : (cur.viewBounds || cur.bounds);
       if (!E.w || !E.h) return;
       const bw = Math.max(b.maxX - b.minX, 1e-9), bh = Math.max(b.maxY - b.minY, 1e-9);
@@ -683,10 +700,30 @@
     };
 
     const zoomAt = (sx, sy, factor) => {
+      E.zt = null;
       const v = E.view, ns = Math.max(E.fit * 0.05, Math.min(E.fit * 200000, v.scale * factor)), f = ns / v.scale;
       const wx = v.cx + (sx - E.w / 2) / v.scale, wy = v.cy - (sy - E.h / 2) / v.scale;
       E.view = { scale: ns, cx: wx - (sx - E.w / 2) / ns, cy: wy + (sy - E.h / 2) / ns };
       report(); schedule();
+    };
+
+
+    /* gentle, eased zoom: the view glides to the target scale instead of jumping, keeping the point under the pointer fixed */
+    const easeZoom = (sx, sy, f) => {
+      const base = E.zt ? E.zt.scale : E.view.scale;
+      const tgt = Math.max(E.fit * 0.05, Math.min(E.fit * 200000, base * f));
+      const v0 = E.view, wx = v0.cx + (sx - E.w / 2) / v0.scale, wy = v0.cy - (sy - E.h / 2) / v0.scale;
+      E.zt = { scale: tgt, sx, sy, wx, wy };
+      if (E.ztRaf) return;
+      const tick = () => {
+        const z = E.zt; if (!z) { E.ztRaf = 0; return; }
+        const cur = E.view.scale, r = Math.log(z.scale / cur);
+        const ns = Math.abs(r) < 0.003 ? z.scale : cur * Math.exp(r * 0.3);
+        E.view = { scale: ns, cx: z.wx - (z.sx - E.w / 2) / ns, cy: z.wy + (z.sy - E.h / 2) / ns };
+        report(); schedule();
+        if (ns === z.scale) { E.zt = null; E.ztRaf = 0; } else E.ztRaf = requestAnimationFrame(tick);
+      };
+      E.ztRaf = requestAnimationFrame(tick);
     };
 
     const toWorld = (sx, sy) => [E.view.cx + (sx - E.w / 2) / E.view.scale, E.view.cy - (sy - E.h / 2) / E.view.scale];
@@ -810,6 +847,7 @@
       const ptrs = new Map(); let drag = null, pinch = null, moved = false;
       const local = ev => { const r = cv.getBoundingClientRect(); return [ev.clientX - r.left, ev.clientY - r.top]; };
       const down = ev => {
+        E.zt = null;
         ev.stopPropagation();
         if (ev.button !== 0 && ev.button !== 1) return;
         if (ev.button === 1) ev.preventDefault();
@@ -853,7 +891,8 @@
       const wheel = ev => {
         ev.preventDefault(); ev.stopPropagation();
         const [sx, sy] = local(ev), k = ev.deltaMode === 1 ? 16 : ev.deltaMode === 2 ? 400 : 1;
-        zoomAt(sx, sy, Math.exp(-ev.deltaY * k * (ev.ctrlKey ? 0.012 : 0.0018)));
+        const dy = Math.max(-240, Math.min(240, ev.deltaY * k));
+        easeZoom(sx, sy, Math.exp(-dy * (ev.ctrlKey ? 0.006 : 0.0008)));
       };
       const key = ev => {
         if (ev.target && /INPUT|SELECT|TEXTAREA/.test(ev.target.tagName)) return;
@@ -870,11 +909,11 @@
       cv.addEventListener('contextmenu', ev => ev.preventDefault());
 
       activeView = {
-        zoomBy(f) { zoomAt(E.w / 2, E.h / 2, f); },
+        zoomBy(f) { easeZoom(E.w / 2, E.h / 2, f); },
         focusTag(id) {
           const list = pr.current.scene.tagIndex.get(id); if (!list || !list.length) return false;
           const r = list[0], want = 16 / Math.max(r.size, 1e-12);
-          E.view = { cx: r.x, cy: r.y, scale: Math.max(E.view.scale, Math.min(want, E.fit * 4000)) };
+          E.zt = null; E.view = { cx: r.x, cy: r.y, scale: Math.max(E.view.scale, Math.min(want, E.fit * 4000)) };
           E.pulse = { x: r.x, y: r.y, t0: performance.now() };
           report(); schedule(); return true;
         }
@@ -947,6 +986,7 @@
     tolerance: () => currentTolerance,
     focusTag: id => !!(activeView && activeView.focusTag(id)),
     zoomBy: f => { if (activeView) activeView.zoomBy(f); },
+    _band: bandCentreline,
     View
   };
 })();

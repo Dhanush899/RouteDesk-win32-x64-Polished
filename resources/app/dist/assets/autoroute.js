@@ -404,7 +404,7 @@
   function fullStrokeGraph(g, strictTopology = true) {
     const key = strictTopology ? 'fullStrictGraph' : 'fullLooseGraph';
     if (!g[key] && g.dxfPaths) {
-      const full = buildDxfGraph(g.dxfPaths);
+      const full = buildDxfGraph(g.dxfPaths, !!g.centreline);
       full.turnLimit = CURVE_TURN;
       g[key] = full;
     }
@@ -420,7 +420,7 @@
 
   // Track graph for CAD line work: ends that nearly touch are merged, and a line end that lands on the
   // side of another line (a turnout leaving a running rail) splits that line so the route can turn there.
-  function buildDxfGraph(paths) {
+  function buildDxfGraph(paths, mergeAll) {
     const TOL = 0.5, TJ = 0.9, CELL = 4, GAPJOIN = 1.2;
     const nodes = [], adj = [], grid = new Map(), isEnd = [];
     const cellKey = (x, y) => x + ',' + y;
@@ -438,7 +438,7 @@
     const segs = [];
     for (const pts of paths) {
       if (pts.length < 2) continue;
-      const ids = pts.map((q, k) => (k === 0 || k === pts.length - 1) ? endNode(q) : addNode(q, false));
+      const ids = pts.map((q, k) => (mergeAll || k === 0 || k === pts.length - 1) ? endNode(q) : addNode(q, false));
       for (let k = 1; k < pts.length; k++) if (ids[k - 1] !== ids[k]) segs.push([ids[k - 1], ids[k]]);
     }
     const cuts = new Map();
@@ -540,9 +540,18 @@
     // Filled track bands (HATCH) have a centreline: trace along it, not along the band outline.
     const cl = (scene.centerlines || []).map(c => c.pts.map(asRoute)).filter(pts => pts.length > 1);
     if (cl.length >= 3) {
-      const cg = buildDxfGraph(cl);
-      Object.assign(cg, { turnLimit: CURVE_TURN, scale, base: null, baseSegments: [], allStrokes: [], dxfPaths: paths.length ? paths : cl, centreline: true });
-      cg.fullStrokeGraph = cg;
+      const cg = buildDxfGraph(cl, true);
+      // fallback graph: the same centrelines plus short links across real breaks in the drawing (rail gaps, joints)
+      const comp = new Array(cg.nodes.length).fill(-1); let nc = 0;
+      for (let i = 0; i < cg.nodes.length; i++) { if (comp[i] >= 0) continue; const st = [i]; comp[i] = nc; while (st.length) { const x = st.pop(); for (const y of cg.adj[x]) if (comp[y] < 0) { comp[y] = nc; st.push(y); } } nc++; }
+      const links = [], maxGap = 40 * scale;
+      for (let i = 0; i < cg.nodes.length; i++) {
+        if (cg.adj[i].size !== 1) continue;
+        let best = -1, bd = maxGap;
+        for (let j = 0; j < cg.nodes.length; j++) { if (comp[j] === comp[i]) continue; const d = dist(cg.nodes[i], cg.nodes[j]); if (d < bd) { bd = d; best = j; } }
+        if (best >= 0) links.push([cg.nodes[i], cg.nodes[best]]);
+      }
+      Object.assign(cg, { turnLimit: CURVE_TURN, scale, base: null, baseSegments: [], allStrokes: [], dxfPaths: cl.concat(links), centreline: true });
       dxfGraphCache.set(scene, cg); return cg;
     }
     const minTrack = 30;
