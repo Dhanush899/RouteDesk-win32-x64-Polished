@@ -531,8 +531,78 @@
       lines: [], polylines: [], circles: [], _traceCache: new Map()
     };
     let cachedEntities = null;
+    let cachedCl = null;
+    Object.defineProperty(scene, 'centerlines', { enumerable: true, configurable: true, get() { return cachedCl || (cachedCl = buildCenterlines(scene)); } });
     Object.defineProperty(scene, 'entities', { enumerable: true, configurable: true, get() { return cachedEntities || (cachedEntities = entitiesFor(scene, null)); } });
     return { scene, labels, tags };
+  }
+
+
+  /* ------------------------------------------------------------------ track centrelines from filled bands */
+  function bandCentreline(loop) {
+    let p = [];
+    for (const q of loop) { const l = p[p.length - 1]; if (!l || Math.hypot(q[0] - l[0], q[1] - l[1]) > 1e-9) p.push(q); }
+    if (p.length > 2 && Math.hypot(p[0][0] - p[p.length - 1][0], p[0][1] - p[p.length - 1][1]) < 1e-9) p.pop();
+    const n = p.length; if (n < 4) return null;
+    let area = 0, per = 0; const len = new Array(n);
+    for (let i = 0; i < n; i++) { const a = p[i], b = p[(i + 1) % n]; area += a[0] * b[1] - b[0] * a[1]; len[i] = Math.hypot(b[0] - a[0], b[1] - a[1]); per += len[i]; }
+    area = Math.abs(area) / 2; if (area <= 0 || per <= 0) return null;
+    const w = 2 * area / per, L = per / 2 - w;
+    if (!(w > 0) || L / w < 2.5) return null;
+    const dir = i => { const a = p[i], b = p[(i + 1) % n], l = len[i] || 1; return [(b[0] - a[0]) / l, (b[1] - a[1]) / l]; };
+    const turn = i => { const d0 = dir((i - 1 + n) % n), d1 = dir(i); return Math.acos(Math.max(-1, Math.min(1, d0[0] * d1[0] + d0[1] * d1[1]))); };
+    const cand = [];
+    for (let i = 0; i < n; i++) if (len[i] >= .4 * w && len[i] <= 3 * w && turn(i) >= .5 && turn((i + 1) % n) >= .5) cand.push(i);
+    if (cand.length < 2) return null;
+    const arc = (i, j) => { let s = 0; for (let k = (i + 1) % n; k !== (j + 1) % n; k = (k + 1) % n) s += len[k]; return s; };
+    let best = null, bs = -1;
+    for (let x = 0; x < cand.length; x++) for (let y = x + 1; y < cand.length; y++) {
+      const i = cand[x], j = cand[y]; if ((i + 1) % n === j || (j + 1) % n === i) continue;
+      const sc = Math.min(arc(i, j) - len[j], arc(j, i) - len[i]); if (sc > bs) { bs = sc; best = [i, j]; }
+    }
+    if (!best || bs < 1.5 * w) return null;
+    const [i, j] = best;
+    const A = [], B = [];
+    for (let k = (i + 1) % n; ; k = (k + 1) % n) { A.push(p[k]); if (k === j) break; }
+    for (let k = (j + 1) % n; ; k = (k + 1) % n) { B.push(p[k]); if (k === i) break; }
+    B.reverse();
+    const cum = ch => { const c = [0]; for (let k = 1; k < ch.length; k++) c.push(c[k - 1] + Math.hypot(ch[k][0] - ch[k - 1][0], ch[k][1] - ch[k - 1][1])); return c; };
+    const cA = cum(A), cB = cum(B), tA = cA[cA.length - 1], tB = cB[cB.length - 1];
+    if (tA <= 0 || tB <= 0) return null;
+    const at = (ch, c, tot, t) => { const d = t * tot; let k = 1; while (k < c.length - 1 && c[k] < d) k++; const sp = c[k] - c[k - 1] || 1, u = Math.max(0, Math.min(1, (d - c[k - 1]) / sp)); return [ch[k - 1][0] + (ch[k][0] - ch[k - 1][0]) * u, ch[k - 1][1] + (ch[k][1] - ch[k - 1][1]) * u]; };
+    const N = Math.max(2, A.length, B.length), out = [];
+    for (let k = 0; k < N; k++) { const t = k / (N - 1), a = at(A, cA, tA, t), b = at(B, cB, tB, t); out.push([(a[0] + b[0]) / 2, (a[1] + b[1]) / 2]); }
+    return { pts: out, w };
+  }
+
+  function buildCenterlines(scene) {
+    const bands = [];
+    for (const f of scene.fills) {
+      if (!f.loops || f.loops.length !== 1 || (f.alpha && f.alpha < 1)) continue;
+      const c = bandCentreline(f.loops[0]); if (c) bands.push({ pts: c.pts, w: c.w, li: f.li });
+    }
+    if (bands.length < 3) return [];
+    const out = bands.map(b => ({ pts: b.pts, li: b.li }));
+    // a band that starts or ends against the SIDE of another band (a turnout) stops half a track-width short
+    // of that band's centreline, so add a short link onto it
+    const segs = []; bands.forEach((b, bi) => { for (let k = 1; k < b.pts.length; k++) segs.push([b.pts[k - 1], b.pts[k], bi]); });
+    if (segs.length > 150000) return out;
+    for (let bi = 0; bi < bands.length; bi++) {
+      const b = bands[bi], reach = b.w * 1.3;
+      for (const e of [b.pts[0], b.pts[b.pts.length - 1]]) {
+        let bd = Infinity, bq = null, touch = false;
+        for (const s of segs) {
+          const dx = s[1][0] - s[0][0], dy = s[1][1] - s[0][1], l2 = dx * dx + dy * dy || 1e-12;
+          let u = ((e[0] - s[0][0]) * dx + (e[1] - s[0][1]) * dy) / l2; u = Math.max(0, Math.min(1, u));
+          const q = [s[0][0] + dx * u, s[0][1] + dy * u], d = Math.hypot(e[0] - q[0], e[1] - q[1]);
+          if (s[2] === bi) continue;
+          if (d < b.w * .05) { touch = true; break; }
+          if (d < bd) { bd = d; bq = q; }
+        }
+        if (!touch && bq && bd <= reach) out.push({ pts: [e, bq], li: b.li });
+      }
+    }
+    return out;
   }
 
   function entitiesFor(scene, hidden) {

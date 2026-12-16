@@ -318,7 +318,7 @@
   }
 
   // Closest place on any track to a click.
-  function snap(g, p, maxDistance = SNAP) {
+  function snap(g, p, maxDistance = (g && g.snapOverride) || SNAP) {
     let best = null;
     g.adj.forEach((set, i) => set.forEach(j => {
       if (j < i) return;
@@ -403,6 +403,11 @@
   // for the smooth-curve filter. It is never used if the original or filtered graph succeeds.
   function fullStrokeGraph(g, strictTopology = true) {
     const key = strictTopology ? 'fullStrictGraph' : 'fullLooseGraph';
+    if (!g[key] && g.dxfPaths) {
+      const full = buildDxfGraph(g.dxfPaths);
+      full.turnLimit = CURVE_TURN;
+      g[key] = full;
+    }
     if (!g[key]) {
       const full = buildGraph(mergeCollinear([...g.baseSegments, ...g.allStrokes]), strictTopology);
       full.turnLimit = CURVE_TURN;
@@ -412,6 +417,70 @@
   }
 
   const pathLength = path => path.reduce((sum,p,i)=>i ? sum+dist(path[i-1],p) : 0,0);
+
+  // Track graph for CAD line work: ends that nearly touch are merged, and a line end that lands on the
+  // side of another line (a turnout leaving a running rail) splits that line so the route can turn there.
+  function buildDxfGraph(paths) {
+    const TOL = 0.5, TJ = 0.9, CELL = 4, GAPJOIN = 1.2;
+    const nodes = [], adj = [], grid = new Map(), isEnd = [];
+    const cellKey = (x, y) => x + ',' + y;
+    const addNode = (p, end) => { const i = nodes.push(p) - 1; adj.push(new Set()); isEnd.push(end); return i; };
+    const endNode = p => {
+      const cx = Math.floor(p[0] / CELL), cy = Math.floor(p[1] / CELL);
+      for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++)
+        for (const i of grid.get(cellKey(cx + dx, cy + dy)) || []) if (dist(nodes[i], p) < TOL) return i;
+      const i = addNode(p, true), k = cellKey(cx, cy);
+      if (!grid.has(k)) grid.set(k, []);
+      grid.get(k).push(i);
+      return i;
+    };
+    const link = (i, j) => { if (i !== j) { adj[i].add(j); adj[j].add(i); } };
+    const segs = [];
+    for (const pts of paths) {
+      if (pts.length < 2) continue;
+      const ids = pts.map((q, k) => (k === 0 || k === pts.length - 1) ? endNode(q) : addNode(q, false));
+      for (let k = 1; k < pts.length; k++) if (ids[k - 1] !== ids[k]) segs.push([ids[k - 1], ids[k]]);
+    }
+    const cuts = new Map();
+    segs.forEach(([ia, ib], si) => {
+      const a = nodes[ia], b = nodes[ib], dx = b[0] - a[0], dy = b[1] - a[1], L = Math.hypot(dx, dy);
+      if (L < 2 * TOL) return;
+      const ux = dx / L, uy = dy / L, steps = Math.max(1, Math.ceil(L / CELL)), seen = new Set(), found = [];
+      for (let s = 0; s <= steps; s++) {
+        const px = a[0] + dx * s / steps, py = a[1] + dy * s / steps, cx = Math.floor(px / CELL), cy = Math.floor(py / CELL);
+        for (let ox = -1; ox <= 1; ox++) for (let oy = -1; oy <= 1; oy++)
+          for (const n of grid.get(cellKey(cx + ox, cy + oy)) || []) {
+            if (n === ia || n === ib || seen.has(n)) continue;
+            seen.add(n);
+            const q = nodes[n], t = (q[0] - a[0]) * ux + (q[1] - a[1]) * uy;
+            if (t <= TOL || t >= L - TOL) continue;
+            if (Math.abs(-(q[0] - a[0]) * uy + (q[1] - a[1]) * ux) <= TJ) found.push([t, n]);
+          }
+      }
+      if (found.length) cuts.set(si, found.sort((x, y) => x[0] - y[0]));
+    });
+    segs.forEach(([ia, ib], si) => {
+      const list = cuts.get(si);
+      if (!list) { link(ia, ib); return; }
+      let prev = ia;
+      for (const [, n] of list) { link(prev, n); prev = n; }
+      link(prev, ib);
+    });
+    // Rails drawn with a small gap: join dead ends that almost meet.
+    for (let i = 0; i < nodes.length; i++) {
+      if (!isEnd[i] || adj[i].size !== 1) continue;
+      const p = nodes[i], cx = Math.floor(p[0] / CELL), cy = Math.floor(p[1] / CELL);
+      let best = -1, bd = GAPJOIN;
+      for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++)
+        for (const j of grid.get(cellKey(cx + dx, cy + dy)) || []) {
+          if (j === i || adj[i].has(j)) continue;
+          const d = dist(p, nodes[j]);
+          if (d < bd) { bd = d; best = j; }
+        }
+      if (best >= 0) link(i, best);
+    }
+    return { nodes, adj };
+  }
 
   const dxfGraphCache = new WeakMap();
   const dxfPoint = p => [Number(p?.x ?? p?.[0] ?? 0), Number(p?.y ?? p?.[1] ?? 0)];
@@ -447,7 +516,7 @@
     const entities=scene.entities||[];
     for(const e of entities){
       const type=String(e.type||'').toUpperCase(); let raw=[];
-      if(type==='LINE') raw=[dxfPoint(e.startPoint),dxfPoint(e.endPoint)];
+      if(type==='LINE') raw=(e.vertices&&e.vertices.length>=2)?[dxfPoint(e.vertices[0]),dxfPoint(e.vertices[1])]:[dxfPoint(e.startPoint),dxfPoint(e.endPoint)];
       else if(type==='ARC') raw=sampleArc(...dxfPoint(e.center),Number(e.radius)||0,Number(e.startAngle)||0,Number(e.endAngle)||0);
       else if(type==='CIRCLE') raw=sampleArc(...dxfPoint(e.center),Number(e.radius)||0,0,Math.PI*2);
       else if(type==='ELLIPSE'){
@@ -466,11 +535,21 @@
       for(const p of scene.polylines||[])if(p.points?.length>1)paths.push(p.points.map(asRoute));
       for(const c of scene.circles||[])paths.push(sampleArc(c.x,c.y,c.r,0,Math.PI*2).map(asRoute));
     }
-    const nodes=[],adj=[],buckets=new Map();
-    const node=p=>{const x=Math.floor(p[0]/3),y=Math.floor(p[1]/3);for(let dx=-1;dx<=1;dx++)for(let dy=-1;dy<=1;dy++)for(const i of buckets.get(`${x+dx},${y+dy}`)||[])if(dist(nodes[i],p)<2.5)return i;const i=nodes.push(p)-1,key=`${x},${y}`;if(!buckets.has(key))buckets.set(key,[]);buckets.get(key).push(i);adj.push(new Set());return i;};
-    for(const pts of paths)for(let i=1;i<pts.length;i++){const a=node(pts[i-1]),b=node(pts[i]);if(a!==b){adj[a].add(b);adj[b].add(a);}}
-    const graph={nodes,adj,turnLimit:CURVE_TURN,scale,base:null,baseSegments:[],allStrokes:[]};
-    graph.fullStrokeGraph=graph;
+    // Long runs of line work are the tracks; symbols, ticks and text boxes are short. Route over the
+    // long ones first and fall back to everything (see fullStrokeGraph) when a leg cannot be found.
+    // Filled track bands (HATCH) have a centreline: trace along it, not along the band outline.
+    const cl = (scene.centerlines || []).map(c => c.pts.map(asRoute)).filter(pts => pts.length > 1);
+    if (cl.length >= 3) {
+      const cg = buildDxfGraph(cl);
+      Object.assign(cg, { turnLimit: CURVE_TURN, scale, base: null, baseSegments: [], allStrokes: [], dxfPaths: paths.length ? paths : cl, centreline: true });
+      cg.fullStrokeGraph = cg;
+      dxfGraphCache.set(scene, cg); return cg;
+    }
+    const minTrack = 30;
+    const longPaths = paths.filter(pts => pathLength(pts) >= minTrack);
+    const graph = buildDxfGraph(longPaths.length ? longPaths : paths);
+    Object.assign(graph, { turnLimit: CURVE_TURN, scale, base: null, baseSegments: [], allStrokes: [], dxfPaths: paths });
+    graph.fullStrokeGraph = graph;
     dxfGraphCache.set(scene,graph);return graph;
   }
 
@@ -563,11 +642,13 @@
   window.addEventListener('click', e => { manualKey = e.shiftKey; }, true);
 
   window.RouteDeskAuto = {
+    _dxfGraph(scene) { return dxfGraphFor(scene); },
     addDxf(o) {
       const manual=!!o.manual||manualKey;
       queue=queue.then(async()=>{
         if(!ready.has(o.scene))o.toast('Preparing DXF route geometry…');
         const g=dxfGraphFor(o.scene),page=o.page??0,scale=g.scale;
+        g.snapOverride=o.tolerance>0?Math.max(1,Math.min(o.tolerance*scale,420)):0;
         ready.add(o.scene);
         let error=null;
         await new Promise(done=>{
