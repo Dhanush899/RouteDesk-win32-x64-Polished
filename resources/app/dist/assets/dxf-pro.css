@@ -1,0 +1,27 @@
+.dxfpro-root{position:absolute;inset:0;z-index:1;overflow:hidden;background:#fff;touch-action:none;user-select:none;-webkit-user-select:none}
+.theme-dark .dxfpro-root{background:#111b24}
+.dxfpro-canvas{display:block;outline:none;cursor:grab;touch-action:none}
+.dxfpro-tools{position:absolute;top:10px;right:12px;display:flex;gap:4px;padding:4px;border:1px solid #d5dce2;border-radius:8px;background:rgba(255,255,255,.94);box-shadow:0 3px 12px #23374a22}
+.theme-dark .dxfpro-tools,.theme-dark .dxfpro-panel{background:rgba(27,39,51,.96);border-color:#344351;color:#dce4eb}
+.dxfpro-btn{height:27px;min-width:27px;padding:0 8px;font-size:11px;line-height:1;cursor:pointer}
+.dxfpro-btn.active{background:#e6f0f7;border-color:#7ea3bd;color:#1f4a66;font-weight:600}
+.theme-dark .dxfpro-btn.active{background:#27455c;border-color:#4d7b9a;color:#e6f2fb}
+.dxfpro-panel{position:absolute;top:52px;right:12px;width:250px;max-height:calc(100% - 110px);display:flex;flex-direction:column;border:1px solid #d5dce2;border-radius:8px;background:rgba(255,255,255,.97);box-shadow:0 6px 22px #23374a30;font-size:11px;color:#2a3947}
+.dxfpro-panel-head{display:flex;align-items:center;gap:8px;padding:8px 10px;border-bottom:1px solid #e6eaee}
+.dxfpro-spacer{flex:1}
+.dxfpro-link{border:0;background:none;color:#2b6a94;cursor:pointer;font-size:11px;padding:2px 4px}
+.dxfpro-link:hover{text-decoration:underline}
+.dxfpro-search{margin:8px 10px 0;height:26px;padding:0 8px;border:1px solid #cbd5dd;border-radius:5px;font-size:11px;background:transparent;color:inherit}
+.dxfpro-layers{overflow:auto;padding:6px 4px;min-height:60px}
+.dxfpro-layer{display:flex;align-items:center;gap:7px;padding:3px 8px;cursor:pointer;border-radius:4px}
+.dxfpro-layer:hover{background:#eef3f7}
+.theme-dark .dxfpro-layer:hover{background:#243342}
+.dxfpro-layer i{width:12px;height:12px;border-radius:3px;border:1px solid #0003;flex:0 0 12px}
+.dxfpro-layer-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dxfpro-layer em{font-style:normal;color:#8794a1;font-size:10px}
+.dxfpro-panel-note{padding:8px 10px;border-top:1px solid #e6eaee;color:#6a7886;font-size:10px;line-height:1.4}
+.dxfpro-hud{position:absolute;left:12px;bottom:10px;display:flex;align-items:center;gap:7px;flex-wrap:wrap;max-width:calc(100% - 24px);padding:4px 9px;border-radius:6px;background:rgba(255,255,255,.9);border:1px solid #d5dce2;font-family:var(--mono,Consolas,monospace);font-size:10px;color:#44515e;pointer-events:none}
+.theme-dark .dxfpro-hud{background:rgba(27,39,51,.92);border-color:#344351;color:#c5d0da}
+.dxfpro-sep{opacity:.5}
+.dxfpro-warn{color:#a15c00;font-weight:600}
+.theme-dark .dxfpro-warn{color:#f2b34c}
