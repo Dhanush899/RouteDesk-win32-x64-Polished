@@ -800,6 +800,7 @@
       cv.addEventListener('contextmenu', ev => ev.preventDefault());
 
       activeView = {
+        zoomBy(f) { zoomAt(E.w / 2, E.h / 2, f); },
         focusTag(id) {
           const list = pr.current.scene.tagIndex.get(id); if (!list || !list.length) return false;
           const r = list[0], want = 16 / Math.max(r.size, 1e-12);
@@ -875,6 +876,7 @@
     traceScene,
     tolerance: () => currentTolerance,
     focusTag: id => !!(activeView && activeView.focusTag(id)),
+    zoomBy: f => { if (activeView) activeView.zoomBy(f); },
     View
   };
 })();
