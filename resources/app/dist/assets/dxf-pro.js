@@ -101,9 +101,83 @@
     }
   }
 
+  /* ------------------------------------------------------------------ parser extensions: HATCH, LEADER */
+  class HatchHandler {
+    constructor() { this.ForEntityName = 'HATCH'; }
+    parseEntity(scanner, curr) {
+      const e = { type: 'HATCH', loops: [], solid: false };
+      let mode = 'head', path = null, edge = null;
+      const closePath = () => { if (path && path.pts.length > 1) e.loops.push(path.pts); path = null; edge = null; };
+      const finishEdge = () => {
+        if (!edge || !path) return;
+        const E = edge; edge = null;
+        let seg = [];
+        if (E.t === 1) seg = [[E.x, E.y], [E.x2, E.y2]];
+        else if (E.t === 2) { const a0 = E.a0 * DEG, a1 = E.a1 * DEG; seg = E.ccw === 0 ? arcPts(E.x, E.y, E.r, -a1, -a0, 1.5 * DEG).reverse() : arcPts(E.x, E.y, E.r, a0, a1, 1.5 * DEG); }
+        else if (E.t === 3) {
+          const ratio = E.ratio || 1; let s = E.a0 * DEG, t = E.a1 * DEG; if (E.ccw === 0) { const k = s; s = -t; t = -k; }
+          while (t <= s) t += TAU;
+          const n = Math.max(16, Math.ceil((t - s) / (2 * DEG)));
+          for (let i = 0; i <= n; i++) { const u = s + (t - s) * i / n, co = Math.cos(u), si = Math.sin(u); seg.push([E.x + E.mx * co - E.my * ratio * si, E.y + E.my * co + E.mx * ratio * si]); }
+        } else if (E.t === 4) seg = E.ctrl.length > 1 ? E.ctrl : [];
+        for (const q of seg) path.pts.push(q);
+      };
+      for (curr = scanner.next(); !scanner.isEOF() && curr.code !== 0; curr = scanner.next()) {
+        const c = curr.code, v = curr.value;
+        if (c === 8) { e.layer = v; continue; }
+        if (c === 6) { e.lineType = v; continue; }
+        if (c === 62) { e.colorIndex = v; continue; }
+        if (c === 420) { e.color = v; continue; }
+        if (c === 67) { e.inPaperSpace = v !== 0; continue; }
+        if (mode === 'head') { if (c === 70) e.solid = v === 1; if (c === 91) mode = 'paths'; continue; }
+        if (mode === 'after') continue;
+        if (c === 97) { finishEdge(); closePath(); mode = 'after'; continue; }
+        if (c === 92) { finishEdge(); closePath(); path = { poly: (v & 2) !== 0, pts: [], bulge: false, closed: true, vs: [] }; continue; }
+        if (!path) continue;
+        if (path.poly) {
+          if (c === 72) path.bulge = v !== 0;
+          else if (c === 73) path.closed = v !== 0;
+          else if (c === 10) path.vs.push({ x: v, y: 0, b: 0 });
+          else if (c === 20 && path.vs.length) path.vs[path.vs.length - 1].y = v;
+          else if (c === 42 && path.vs.length) path.vs[path.vs.length - 1].b = v;
+          if (c === 93) path.vs = [];
+          path.pts = null;
+          // rebuild polyline points lazily when the path closes
+          if (!path.rebuild) { path.rebuild = true; const p = path; Object.defineProperty(p, 'pts', { configurable: true, get() { const out = []; const n = p.vs.length; if (!n) return out; out.push([p.vs[0].x, p.vs[0].y]); const cnt = p.closed ? n : n - 1; for (let i = 0; i < cnt; i++) { const a = [p.vs[i].x, p.vs[i].y], b = [p.vs[(i + 1) % n].x, p.vs[(i + 1) % n].y], bu = p.vs[i].b; const sg = Math.abs(bu) > 1e-9 ? bulgePts(a, b, bu) : [a, b]; for (let k = 1; k < sg.length; k++) out.push(sg[k]); } return out; }, set() {} }); }
+          continue;
+        }
+        if (c === 93) continue;
+        if (c === 72) { finishEdge(); edge = { t: v, x: 0, y: 0, x2: 0, y2: 0, r: 0, a0: 0, a1: 0, ccw: 1, ratio: 1, mx: 0, my: 0, ctrl: [] }; continue; }
+        if (!edge) continue;
+        if (edge.t === 4) { if (c === 10) edge.ctrl.push([v, 0]); else if (c === 20 && edge.ctrl.length) edge.ctrl[edge.ctrl.length - 1][1] = v; continue; }
+        if (c === 10) edge.x = v; else if (c === 20) edge.y = v;
+        else if (c === 11) { edge.x2 = v; edge.mx = v; } else if (c === 21) { edge.y2 = v; edge.my = v; }
+        else if (c === 40) { edge.r = v; edge.ratio = v; }
+        else if (c === 50) edge.a0 = v; else if (c === 51) edge.a1 = v; else if (c === 73) edge.ccw = v;
+      }
+      finishEdge(); closePath();
+      return e;
+    }
+  }
+  class LeaderHandler {
+    constructor() { this.ForEntityName = 'LEADER'; }
+    parseEntity(scanner, curr) {
+      const e = { type: 'LEADER', vertices: [] };
+      let first = true;
+      for (curr = scanner.next(); !scanner.isEOF() && curr.code !== 0; curr = scanner.next()) {
+        const c = curr.code, v = curr.value;
+        if (c === 8) e.layer = v; else if (c === 6) e.lineType = v; else if (c === 62) e.colorIndex = v; else if (c === 420) e.color = v; else if (c === 67) e.inPaperSpace = v !== 0;
+        else if (c === 10) e.vertices.push({ x: v, y: 0 }); else if (c === 20 && e.vertices.length) e.vertices[e.vertices.length - 1].y = v;
+      }
+      return e;
+    }
+  }
+
   function parse(TR, text) {
     const parser = new TR();
     parser.registerEntityHandler(AttribHandler);
+    parser.registerEntityHandler(HatchHandler);
+    parser.registerEntityHandler(LeaderHandler);
     return parser.parseSync(text);
   }
 
@@ -332,6 +406,19 @@
           layers[li].count++;
           break;
         }
+        case 'LEADER': { const v = (e.vertices || []).map(pt); if (v.length > 1) pushPoly(v, false, li, col, st, ctx); break; }
+        case 'HATCH': {
+          const loops = (e.loops || []).filter(l => l.length > 2);
+          {
+            const wl = loops.map(l => l.map(q => ap(ctx.m, q[0], q[1])));
+            if (wl.length) {
+              const bb = [Infinity, Infinity, -Infinity, -Infinity];
+              for (const l of wl) for (const q of l) { if (q[0] < bb[0]) bb[0] = q[0]; if (q[1] < bb[1]) bb[1] = q[1]; if (q[0] > bb[2]) bb[2] = q[0]; if (q[1] > bb[3]) bb[3] = q[1]; }
+              fills.push({ pts: wl[0], loops: wl, li, col, bb, alpha: e.solid ? 1 : 0.16 }); layers[li].count++;
+            }
+          }
+          break;
+        }
         case 'POINT': { const w = ap(ctx.m, ...pt(e.position)); points.push({ x: w[0], y: w[1], li, col }); layers[li].count++; break; }
         case 'TEXT': case 'MTEXT': case 'ATTRIB': textEntity(e, type, li, col, ctx); break;
         case 'ATTDEF': break;
@@ -435,7 +522,7 @@
 
     /* skipped entity types worth telling the user about */
     const notDrawn = {};
-    const rawSkip = rawText ? (rawText.match(/(?:^|\n)\s*0\s*\r?\n(HATCH|MLEADER|LEADER|WIPEOUT|IMAGE|MLINE|ACAD_PROXY_ENTITY|OLE2FRAME|REGION|3DSOLID|XLINE|RAY)\s*\r?(?=\n)/g) || []) : [];
+    const rawSkip = rawText ? (rawText.match(/(?:^|\n)\s*0\s*\r?\n(MLEADER|WIPEOUT|IMAGE|MLINE|ACAD_PROXY_ENTITY|OLE2FRAME|REGION|3DSOLID|XLINE|RAY)\s*\r?(?=\n)/g) || []) : [];
     for (const s of rawSkip) { const k = s.trim().split(/\s+/).pop(); notDrawn[k] = (notDrawn[k] || 0) + 1; }
 
     const scene = {
@@ -549,8 +636,11 @@
       for (const f of sc.fills) {
         if (hid.has(f.li) || f.bb[2] < x0 || f.bb[0] > x1 || f.bb[3] < y0 || f.bb[1] > y1) continue;
         ctx.fillStyle = paint(f.col, dark, o.mono); ctx.beginPath();
-        f.pts.forEach((v, i) => { const sx = (v[0] - cx) * scale + hw, sy = hh - (v[1] - cy) * scale; i ? ctx.lineTo(sx, sy) : ctx.moveTo(sx, sy); });
-        ctx.closePath(); ctx.fill();
+        for (const lp of (f.loops || [f.pts])) {
+          lp.forEach((v, i) => { const sx = (v[0] - cx) * scale + hw, sy = hh - (v[1] - cy) * scale; i ? ctx.lineTo(sx, sy) : ctx.moveTo(sx, sy); });
+          ctx.closePath();
+        }
+        ctx.globalAlpha = f.alpha || 1; ctx.fill('evenodd'); ctx.globalAlpha = 1;
       }
 
       for (const g of sc.groups) {
