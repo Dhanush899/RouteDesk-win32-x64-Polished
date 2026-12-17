@@ -38,3 +38,6 @@
 .dxfpro-hud{bottom:24px !important}
 .dxfpro-tools{right:26px !important}
 .dxfpro-panel{right:26px !important}
+
+.dxfpro-tagbadge{display:inline-flex;align-items:center;justify-content:center;width:18px;height:18px;border-radius:4px;background:#e8eef3;border:1px solid #c5d0da;font-size:11px;flex:0 0 18px}
+.theme-dark .dxfpro-tagbadge{background:#243342;border-color:#3a4b5b}

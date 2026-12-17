@@ -303,6 +303,13 @@
   };
 
   const TAG_RE = /\bR-[0-9]+\b/gi;
+  /* tag-type filter: shared with the app, which asks it to narrow the tag list, trace, count and export */
+  const TAG_TYPES = [['N', 'Normal tag'], ['S', 'Signal foot tag'], ['T', 'TIN discrimination / turnout tag'], ['G', 'Gate tag'], ['X', 'Exit tag'], ['L', 'Adjacent line info. tag'], ['A', 'Adjustment / junction tag']];
+  const Filt = window.RouteDeskFilter = {
+    off: new Set(),
+    apply(list, kind) { return (kind === 'dxf' && Filt.off.size && Array.isArray(list)) ? list.filter(r => !Filt.off.has(r.type || '?')) : list; },
+    set(next) { Filt.off = next; try { if (window.RouteDeskNames && window.RouteDeskNames.bump) window.RouteDeskNames.bump(); } catch (e) { /* ignore */ } }
+  };
 
   /* ------------------------------------------------------------------ scene builder */
   function buildScene(parsed, rawText) {
@@ -526,9 +533,36 @@
           const rec = { id, page: 0, x, y, size: t.h };
           tags.push(rec);
           (tagIndex.get(id) || tagIndex.set(id, []).get(id)).push(rec);
-          (t.tags || (t.tags = [])).push({ id, line: li, index: m.index, length: m[0].length });
+          (t.tags || (t.tags = [])).push({ id, line: li, index: m.index, length: m[0].length, rec });
         }
       });
+    }
+
+    /* tag type = the letter printed beside each R tag in its flag (N S T G X L A); each letter serves one tag, nearest pairs first */
+    const tagTypes = {};
+    {
+      const TYPES = 'NSTGXLA', lets = [];
+      for (const t of texts) {
+        if (t.lines.length !== 1) continue;
+        const sv = String(t.lines[0]).trim().toUpperCase();
+        if (sv.length === 1 && TYPES.indexOf(sv) >= 0) lets.push({ x: t.x, y: t.y, c: sv, used: false });
+      }
+      if (lets.length && tags.length) {
+        const sizes = tags.map(r => r.size).sort((a, b) => a - b);
+        const R = 9.5 * (sizes[sizes.length >> 1] || fallbackH), cell = Math.max(R, 1e-6), grid = new Map();
+        lets.forEach((l, i) => { const k = Math.floor(l.x / cell) + ',' + Math.floor(l.y / cell); (grid.get(k) || grid.set(k, []).get(k)).push(i); });
+        const pairs = [];
+        tags.forEach((r, ti) => {
+          const gx = Math.floor(r.x / cell), gy = Math.floor(r.y / cell);
+          for (let ax = gx - 1; ax <= gx + 1; ax++) for (let ay = gy - 1; ay <= gy + 1; ay++) {
+            const arr = grid.get(ax + ',' + ay); if (!arr) continue;
+            for (const li of arr) { const d = Math.hypot(lets[li].x - r.x, lets[li].y - r.y); if (d <= R) pairs.push([d, ti, li]); }
+          }
+        });
+        pairs.sort((a, b) => a[0] - b[0]);
+        for (const [, ti, li] of pairs) { if (tags[ti].type || lets[li].used) continue; tags[ti].type = lets[li].c; lets[li].used = true; }
+      }
+      for (const r of tags) { const k = r.type || '?'; tagTypes[k] = (tagTypes[k] || 0) + 1; }
     }
 
     /* a layer of its own for the N tags, e.g. (N-124), so they can be switched on and off like the S TAG layer */
@@ -568,7 +602,7 @@
 
     const scene = {
       kind: 'dxf-pro', bounds, viewBounds, fullBounds, layers, groups: [...groupMap.values()], polys, fills, points, texts,
-      tags, tagIndex, labels, notDrawn, truncated, drawnPolys: drawnModel,
+      tags, tagTypes, tagIndex, labels, notDrawn, truncated, drawnPolys: drawnModel,
       lines: [], polylines: [], circles: [], _traceCache: new Map()
     };
     let cachedEntities = null;
@@ -816,6 +850,9 @@
     const [showText, setShowText] = useState(true);
     const [mono, setMono] = useState(false);
     const [panel, setPanel] = useState(false);
+    const [fpanel, setFpanel] = useState(false);
+    const [off, setOffState] = useState(() => new Set(Filt.off));
+    const setOff = n => { Filt.set(n); setOffState(n); };
     const [filter, setFilter] = useState('');
     const pr = useRef(props); pr.current = props;
     const op = useRef({}); op.current = { hidden, showText, mono };
@@ -970,15 +1007,17 @@
         for (const t of sc.texts) {
           if (hid.has(t.li)) continue;
           const hpx = t.h * scale, isTag = !!t.tags;
+          const FOFF = window.RouteDeskFilter && window.RouteDeskFilter.off, dimmed = isTag && FOFF && FOFF.size && t.tags.every(g => FOFF.has((g.rec && g.rec.type) || '?'));
           const sx = (t.x - cx) * scale + hw, sy = hh - (t.y - cy) * scale;
           const reach = Math.max(t.h * 0.62 * t.maxLen, t.h * t.lines.length * 1.4) * scale;
           if (sx < -reach || sx > W + reach || sy < -reach || sy > H + reach) continue;
           if (hpx < 3) {
-            if (isTag) { ctx.fillStyle = tagCol; ctx.beginPath(); ctx.arc(sx, sy, 1.8, 0, TAU); ctx.fill(); }
+            if (isTag) { ctx.fillStyle = tagCol; ctx.globalAlpha = dimmed ? 0.22 : 1; ctx.beginPath(); ctx.arc(sx, sy, 1.8, 0, TAU); ctx.fill(); ctx.globalAlpha = 1; }
             continue;
           }
           const fpx = Math.min(1500, hpx * 1.4), n = t.lines.length, lh = fpx * 1.25;
           ctx.save();
+          if (dimmed) ctx.globalAlpha = 0.22;
           ctx.translate(sx, sy); ctx.rotate(-t.rot);
           ctx.font = (isTag ? '700 ' : '') + fpx.toFixed(1) + 'px ' + fam;
           ctx.textAlign = t.ha === 'c' ? 'center' : t.ha === 'r' ? 'right' : 'left';
@@ -1112,8 +1151,8 @@
     }, []);
 
     /* new drawing */
-    useEffect(() => { E.sceneFor = scene; setHidden(initialHidden(scene)); fitTo(false); }, [scene]);
-    useEffect(() => { schedule(); }, [hidden, showText, mono, props.traces, props.selected, props.tracing]);
+    useEffect(() => { E.sceneFor = scene; setHidden(initialHidden(scene)); setFpanel(false); if (Filt.off.size) setOff(new Set()); fitTo(false); }, [scene]);
+    useEffect(() => { schedule(); }, [hidden, showText, mono, off, props.traces, props.selected, props.tracing]);
     useEffect(() => { if (cvRef.current) cvRef.current.style.cursor = props.tracing ? 'crosshair' : 'grab'; }, [props.tracing]);
     /* toolbar zoom buttons / select */
     useEffect(() => {
@@ -1126,6 +1165,8 @@
     const stop = ev => ev.stopPropagation();
     const btn = (label, title, onClick, active) => h('button', { type: 'button', className: 'tool-button dxfpro-btn' + (active ? ' active' : ''), title, 'aria-label': title, onClick }, label);
     const visibleCount = scene.layers.length - hidden.size;
+    const fTypes = TAG_TYPES.concat((scene.tagTypes && scene.tagTypes['?']) ? [['?', 'Other / no type letter']] : []);
+    const fOffCount = fTypes.filter(x => off.has(x[0])).length;
     const q = filter.trim().toLowerCase();
     const order = scene.layers.map((l, i) => i).filter(i => !q || scene.layers[i].name.toLowerCase().includes(q)).sort((a, b) => scene.layers[a].name.localeCompare(scene.layers[b].name, undefined, { numeric: true }));
     const toggleLayer = i => setHidden(prev => { const n = new Set(prev); n.has(i) ? n.delete(i) : n.add(i); return n; });
@@ -1144,7 +1185,22 @@
         btn('All', 'Zoom to everything, including far-away objects', () => fitTo(true)),
         btn('Text', 'Show or hide text', () => setShowText(v => !v), showText),
         btn('Colour', 'Layer colours or single colour', () => setMono(v => !v), !mono),
-        btn('Layers ' + visibleCount + '/' + scene.layers.length, 'Show or hide layers', () => setPanel(v => !v), panel)),
+        btn('Layers ' + visibleCount + '/' + scene.layers.length, 'Show or hide layers', () => { setPanel(v => !v); setFpanel(false); }, panel),
+        btn('Filter ' + (fTypes.length - fOffCount) + '/' + fTypes.length, 'Choose which tag types are listed, traced and exported', () => { setFpanel(v => !v); setPanel(false); }, fpanel || fOffCount > 0)),
+      fpanel && h('div', { className: 'dxfpro-panel', onPointerDown: stop, onClick: stop, onWheel: stop },
+        h('div', { className: 'dxfpro-panel-head' },
+          h('b', null, 'Tag filter'),
+          h('span', { className: 'dxfpro-spacer' }),
+          h('button', { type: 'button', className: 'dxfpro-link', onClick: () => setOff(new Set()) }, 'All'),
+          h('button', { type: 'button', className: 'dxfpro-link', onClick: () => setOff(new Set(fTypes.map(x => x[0]))) }, 'None'),
+          h('button', { type: 'button', className: 'dxfpro-link', onClick: () => setFpanel(false), 'aria-label': 'Close filter' }, '×')),
+        h('div', { className: 'dxfpro-layers' }, fTypes.map(([k, name]) =>
+          h('label', { key: k, className: 'dxfpro-layer' },
+            h('input', { type: 'checkbox', checked: !off.has(k), onChange: () => { const n = new Set(off); n.has(k) ? n.delete(k) : n.add(k); setOff(n); } }),
+            h('b', { className: 'dxfpro-tagbadge' }, k === '?' ? '?' : k),
+            h('span', { className: 'dxfpro-layer-name', title: name }, name),
+            h('em', null, (scene.tagTypes && scene.tagTypes[k]) || 0)))),
+        h('div', { className: 'dxfpro-panel-note' }, 'Only ticked tag types are listed, traced, counted and exported. Unticked ones are dimmed in the drawing.')),
       panel && h('div', { className: 'dxfpro-panel', onPointerDown: stop, onClick: stop, onWheel: stop },
         h('div', { className: 'dxfpro-panel-head' },
           h('b', null, 'Layers'),
