@@ -304,11 +304,37 @@
 
   const TAG_RE = /\bR-[0-9]+\b/gi;
   /* tag-type filter: shared with the app, which asks it to narrow the tag list, trace, count and export */
-  const TAG_TYPES = [['N', 'Normal tag'], ['S', 'Signal foot tag'], ['T', 'TIN discrimination / turnout tag'], ['G', 'Gate tag'], ['X', 'Exit tag'], ['L', 'Adjacent line info. tag'], ['A', 'Adjustment / junction tag']];
+  const TAG_TYPES = [['N', 'Normal tag'], ['S', 'Signal foot tag'], ['SH', 'Shunt foot tag'], ['T', 'TIN discrimination / turnout tag'], ['G', 'Gate tag'], ['X', 'Exit tag'], ['L', 'Adjacent line info. tag'], ['A', 'Adjustment / junction tag']];
   const Filt = window.RouteDeskFilter = {
     off: new Set(),
     apply(list, kind) { return (kind === 'dxf' && Filt.off.size && Array.isArray(list)) ? list.filter(r => !Filt.off.has(r.type || '?')) : list; },
-    set(next) { Filt.off = next; try { if (window.RouteDeskNames && window.RouteDeskNames.bump) window.RouteDeskNames.bump(); } catch (e) { /* ignore */ } }
+    set(next) { Filt.off = next; Filt.bump(); },
+    bump() { try { if (window.RouteDeskNames && window.RouteDeskNames.bump) window.RouteDeskNames.bump(); } catch (e) { /* ignore */ } if (Filt.refresh) Filt.refresh(); if (activeView && activeView.redraw) activeView.redraw(); },
+    /* signal / shunt marks the user made by right-click, remembered per drawing file */
+    kinds: (() => { try { return JSON.parse(localStorage.getItem('routedesk-tag-kinds') || '{}') || {}; } catch (e) { return {}; } })(),
+    scene: null, file: '',
+    recount(sc) { const c = {}; for (const r of sc.tags) { const k = r.type || '?'; c[k] = (c[k] || 0) + 1; } sc.tagTypes = c; },
+    applyKinds(sc, file) {
+      Filt.scene = sc; Filt.file = file || '';
+      for (const r of sc.tags) if (r.base) r.type = Filt.kinds[Filt.file + '|' + r.id] || r.auto;
+      Filt.recount(sc);
+    },
+    mark(id, kind) {
+      const k = Filt.file + '|' + id;
+      if (kind) Filt.kinds[k] = kind; else delete Filt.kinds[k];
+      try { localStorage.setItem('routedesk-tag-kinds', JSON.stringify(Filt.kinds)); } catch (e) { /* ignore */ }
+      if (Filt.scene) Filt.applyKinds(Filt.scene, Filt.file);
+      Filt.bump();
+    },
+    label(r) { return !r || !r.type ? 'DXF text' : r.type === 'S' ? 'S signal' : r.type === 'SH' ? 'SH shunt' : r.type === 'S?' ? 'S? not sure' : r.type; },
+    menu(ev, r) {
+      if (!r || !r.base || !window.RouteDeskNames || !window.RouteDeskNames.menu) return;
+      const mine = Filt.kinds[Filt.file + '|' + r.id], items = [];
+      if (r.type !== 'S') items.push({ label: 'Mark ' + r.id + ' as signal foot (S)', run: () => Filt.mark(r.id, 'S') });
+      if (r.type !== 'SH') items.push({ label: 'Mark ' + r.id + ' as shunt (SH)', run: () => Filt.mark(r.id, 'SH') });
+      if (mine) items.push({ label: 'Back to automatic', run: () => Filt.mark(r.id, null) });
+      ev.preventDefault(); window.RouteDeskNames.menu(ev, items);
+    }
   };
 
   /* ------------------------------------------------------------------ scene builder */
@@ -569,6 +595,25 @@
         if (r.type || !typedIds.has(r.id)) continue;
         tags.splice(i, 1);
         const arr = tagIndex.get(r.id); if (arr) { const k = arr.indexOf(r); if (k >= 0) arr.splice(k, 1); }
+      }
+      /* S tags are either a signal foot or a shunt foot. Read the signal name beside the post: S## = signal, SH### = shunt
+         (a post carrying both counts as a signal). No clear name close by -> 'S?' (not sure); mark those by right-click. */
+      {
+        const nameRe = /^(SH|S)\s?\d+[A-Za-z]?$/i, names = [];
+        for (const t of texts) {
+          if (t.lines.length !== 1) continue;
+          const sv = String(t.lines[0]).trim();
+          if (nameRe.test(sv)) names.push({ x: t.x, y: t.y, h: t.h || fallbackH, sh: /^SH/i.test(sv) });
+        }
+        for (const r of tags) {
+          if (r.type !== 'S') continue;
+          r.base = 'S';
+          let n0 = null, bd = Infinity;
+          for (const n of names) { const dd = Math.hypot(n.x - r.x, n.y - r.y); if (dd < bd) { bd = dd; n0 = n; } }
+          if (!n0 || bd > 22 * (r.size || fallbackH)) { r.type = r.auto = 'S?'; continue; }
+          const row = names.filter(n => Math.abs(n.y - n0.y) < n0.h * 1.2 && Math.abs(n.x - n0.x) < n0.h * 25);
+          r.type = r.auto = row.some(n => !n.sh) ? 'S' : 'SH';
+        }
       }
       for (const r of tags) { const k = r.type || '?'; tagTypes[k] = (tagTypes[k] || 0) + 1; }
     }
@@ -861,6 +906,8 @@
     const [fpanel, setFpanel] = useState(false);
     const [off, setOffState] = useState(() => new Set(Filt.off));
     const setOff = n => { Filt.set(n); setOffState(n); };
+    const [, tick] = useState(0);
+    useEffect(() => { Filt.refresh = () => tick(x => x + 1); return () => { Filt.refresh = null; }; }, []);
     const [filter, setFilter] = useState('');
     const pr = useRef(props); pr.current = props;
     const op = useRef({}); op.current = { hidden, showText, mono };
@@ -1140,6 +1187,7 @@
       cv.addEventListener('contextmenu', ev => ev.preventDefault());
 
       activeView = {
+        redraw() { schedule(); },
         zoomBy(f) { easeZoom(E.w / 2, E.h / 2, f); },
         goTo(x, y, z) { E.zt = null; E.view = { cx: x, cy: y, scale: E.fit * z }; report(); schedule(); },
         focusTag(id) {
@@ -1159,7 +1207,8 @@
     }, []);
 
     /* new drawing */
-    useEffect(() => { E.sceneFor = scene; setHidden(initialHidden(scene)); setFpanel(false); if (Filt.off.size) setOff(new Set()); fitTo(false); }, [scene]);
+    useEffect(() => { E.sceneFor = scene; Filt.applyKinds(scene, props.file); setHidden(initialHidden(scene)); setFpanel(false); if (Filt.off.size) setOff(new Set()); fitTo(false); }, [scene]);
+    useEffect(() => { if (Filt.scene === scene && Filt.file !== (props.file || '')) { Filt.applyKinds(scene, props.file); Filt.bump(); } }, [props.file]);
     useEffect(() => { schedule(); }, [hidden, showText, mono, off, props.traces, props.selected, props.tracing]);
     useEffect(() => { if (cvRef.current) cvRef.current.style.cursor = props.tracing ? 'crosshair' : 'grab'; }, [props.tracing]);
     /* toolbar zoom buttons / select */
@@ -1173,7 +1222,7 @@
     const stop = ev => ev.stopPropagation();
     const btn = (label, title, onClick, active) => h('button', { type: 'button', className: 'tool-button dxfpro-btn' + (active ? ' active' : ''), title, 'aria-label': title, onClick }, label);
     const visibleCount = scene.layers.length - hidden.size;
-    const fTypes = TAG_TYPES.concat((scene.tagTypes && scene.tagTypes['?']) ? [['?', 'Other / no type letter']] : []);
+    const fTypes = TAG_TYPES.concat((scene.tagTypes && scene.tagTypes['S?']) ? [['S?', 'S: signal or shunt not sure']] : [], (scene.tagTypes && scene.tagTypes['?']) ? [['?', 'Other / no type letter']] : []);
     const fOffCount = fTypes.filter(x => off.has(x[0])).length;
     const q = filter.trim().toLowerCase();
     const order = scene.layers.map((l, i) => i).filter(i => !q || scene.layers[i].name.toLowerCase().includes(q)).sort((a, b) => scene.layers[a].name.localeCompare(scene.layers[b].name, undefined, { numeric: true }));
@@ -1205,10 +1254,10 @@
         h('div', { className: 'dxfpro-layers' }, fTypes.map(([k, name]) =>
           h('label', { key: k, className: 'dxfpro-layer' },
             h('input', { type: 'checkbox', checked: !off.has(k), onChange: () => { const n = new Set(off); n.has(k) ? n.delete(k) : n.add(k); setOff(n); } }),
-            h('b', { className: 'dxfpro-tagbadge' }, k === '?' ? '?' : k),
+            h('b', { className: 'dxfpro-tagbadge' }, k),
             h('span', { className: 'dxfpro-layer-name', title: name }, name),
             h('em', null, (scene.tagTypes && scene.tagTypes[k]) || 0)))),
-        h('div', { className: 'dxfpro-panel-note' }, 'Only ticked tag types are listed, traced, counted and exported. Unticked ones are dimmed in the drawing.')),
+        h('div', { className: 'dxfpro-panel-note' }, 'Only ticked tag types are listed, traced, counted and exported. Unticked ones are dimmed. S / SH is read from the signal name beside the post; fix any wrong one by right-clicking the tag in the R-NUMBER TAGS list.')),
       panel && h('div', { className: 'dxfpro-panel', onPointerDown: stop, onClick: stop, onWheel: stop },
         h('div', { className: 'dxfpro-panel-head' },
           h('b', null, 'Layers'),
