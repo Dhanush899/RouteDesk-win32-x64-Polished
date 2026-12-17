@@ -636,6 +636,104 @@
     return { pts: out, w };
   }
 
+
+  /* A track section drawn only as two thin parallel rail lines (no fill) still has a centre: find such pairs,
+     spaced about one band-width apart, and add their middle line as another "band". */
+  function railPairs(scene, bands) {
+    const ws = bands.map(b => b.w).sort((a, b) => a - b), W = ws[ws.length >> 1];
+    if (!(W > 0)) return;
+    const cell = 2 * W, key = (x, y) => Math.floor(x / cell) + ',' + Math.floor(y / cell);
+    const grid = new Map(), segs = [];
+    const addSeg = (poly, k, ax, ay, bx, by) => {
+      const L = Math.hypot(bx - ax, by - ay); if (L < 0.05 * W) return;
+      const id = segs.push({ poly, k, ax, ay, bx, by, L, ux: (bx - ax) / L, uy: (by - ay) / L }) - 1;
+      const n = Math.max(1, Math.ceil(L / cell));
+      const seen = new Set();
+      for (let t = 0; t <= n; t++) {
+        const x = ax + (bx - ax) * t / n, y = ay + (by - ay) * t / n;
+        for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) {
+          const kk = key(x + dx * cell, y + dy * cell); if (seen.has(kk)) continue; seen.add(kk);
+          (grid.get(kk) || grid.set(kk, []).get(kk)).push(id);
+        }
+      }
+    };
+    const lens = [];
+    scene.polys.forEach((q, pi) => {
+      const a = q.p; let L = 0;
+      for (let k = 2; k < a.length; k += 2) L += Math.hypot(a[k] - a[k - 2], a[k + 1] - a[k - 1]);
+      lens.push(L);
+      if (L < 4 * W || L > 5000 * W) return;
+      for (let k = 2, si = 0; k < a.length; k += 2, si++) addSeg(pi, si, a[k - 2], a[k - 1], a[k], a[k + 1]);
+    });
+    if (segs.length > 400000) return;
+    // existing centrelines: do not repeat a section already covered by a filled band
+    const cgrid = new Map(), csegs = [];
+    const addC = (ax, ay, bx, by) => {
+      const id = csegs.push([ax, ay, bx, by]) - 1, L = Math.hypot(bx - ax, by - ay), n = Math.max(1, Math.ceil(L / cell));
+      for (let t = 0; t <= n; t++) { const x = ax + (bx - ax) * t / n, y = ay + (by - ay) * t / n; const kk = key(x, y); const l = cgrid.get(kk) || cgrid.set(kk, []).get(kk); if (l[l.length - 1] !== id) l.push(id); }
+    };
+    for (const b of bands) for (let k = 1; k < b.pts.length; k++) addC(b.pts[k - 1][0], b.pts[k - 1][1], b.pts[k][0], b.pts[k][1]);
+    const covered = (x, y) => {
+      for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++)
+        for (const id of cgrid.get(key(x + dx * cell, y + dy * cell)) || []) {
+          const c = csegs[id], vx = c[2] - c[0], vy = c[3] - c[1], l2 = vx * vx + vy * vy || 1e-12;
+          let u = ((x - c[0]) * vx + (y - c[1]) * vy) / l2; u = Math.max(0, Math.min(1, u));
+          if (Math.hypot(x - c[0] - vx * u, y - c[1] - vy * u) < 0.45 * W) return true;
+        }
+      return false;
+    };
+    const cosMax = Math.cos(12 * Math.PI / 180), found = [];
+    scene.polys.forEach((P, pi) => {
+      if (lens[pi] < 4 * W || lens[pi] > 5000 * W) return;
+      const a = P.p, step = 0.7 * W; let run = null, lastQ = -1;
+      const flush = () => { if (run && run.pts.length >= 3) found.push(run); run = null; lastQ = -1; };
+      for (let k = 2; k < a.length; k += 2) {
+        const ax = a[k - 2], ay = a[k - 1], bx = a[k], by = a[k + 1], L = Math.hypot(bx - ax, by - ay); if (L < 1e-9) continue;
+        const ux = (bx - ax) / L, uy = (by - ay) / L, n = Math.max(1, Math.round(L / step));
+        for (let t = 0; t <= n; t++) {
+          const x = ax + (bx - ax) * t / n, y = ay + (by - ay) * t / n;
+          let best = null, bd = Infinity;
+          for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++)
+            for (const id of grid.get(key(x + dx * cell, y + dy * cell)) || []) {
+              const sg = segs[id];
+              if (sg.poly === pi && Math.abs(sg.k - (k / 2 - 1)) < 4) continue;
+              if (Math.abs(sg.ux * ux + sg.uy * uy) < cosMax) continue;
+              let u = ((x - sg.ax) * sg.ux + (y - sg.ay) * sg.uy); if (u < -0.15 * W || u > sg.L + 0.15 * W) continue;
+              u = Math.max(0, Math.min(sg.L, u));
+              const qx = sg.ax + sg.ux * u, qy = sg.ay + sg.uy * u, d = Math.hypot(x - qx, y - qy);
+              if (d < 0.75 * W || d > 1.3 * W) continue;
+              if (Math.abs(d - W) < bd) { bd = Math.abs(d - W); best = { q: sg.poly, mx: (x + qx) / 2, my: (y + qy) / 2 }; }
+            }
+          if (best && !covered(best.mx, best.my)) {
+            if (run && lastQ !== best.q) flush();
+            if (!run) run = { pts: [], li: P.li };
+            run.pts.push([best.mx, best.my]); lastQ = best.q;
+          } else flush();
+        }
+      }
+      flush();
+    });
+    // keep only pair-sections that continue a filled track band (or another accepted section), once each; this
+    // leaves out tick marks, boxes and dimension lines that merely happen to run side by side
+    const ends = bands.map(b => [b.pts[0], b.pts[b.pts.length - 1]]).flat();
+    const near = (p) => ends.some(e => Math.hypot(e[0] - p[0], e[1] - p[1]) <= 1.8 * W);
+    let pool = found.filter(r => { let L = 0; for (let k = 1; k < r.pts.length; k++) L += Math.hypot(r.pts[k][0] - r.pts[k - 1][0], r.pts[k][1] - r.pts[k - 1][1]); return L >= 1.5 * W; });
+    for (let pass = 0; pass < 6 && pool.length; pass++) {
+      const rest = [];
+      for (const r of pool) {
+        const a = r.pts[0], b = r.pts[r.pts.length - 1];
+        if (!(near(a) || near(b))) { rest.push(r); continue; }
+        let hit = 0; for (const q of r.pts) if (covered(q[0], q[1])) hit++;
+        if (hit > r.pts.length * 0.6) continue;
+        for (let k = 1; k < r.pts.length; k++) addC(r.pts[k - 1][0], r.pts[k - 1][1], r.pts[k][0], r.pts[k][1]);
+        bands.push({ pts: r.pts, w: W, li: r.li, rail: true });
+        ends.push(a, b);
+      }
+      if (rest.length === pool.length) break;
+      pool = rest;
+    }
+  }
+
   function buildCenterlines(scene) {
     const bands = [];
     for (const f of scene.fills) {
@@ -643,7 +741,8 @@
       const c = bandCentreline(f.loops[0]); if (c) bands.push({ pts: c.pts, w: c.w, li: f.li });
     }
     if (bands.length < 3) return [];
-    const out = bands.map(b => ({ pts: b.pts, li: b.li }));
+    railPairs(scene, bands);
+    const out = bands.map(b => ({ pts: b.pts, li: b.li, rail: !!b.rail }));
     // a band that starts or ends against the SIDE of another band (a turnout) stops half a track-width short
     // of that band's centreline, so add a short link onto it
     const segs = []; bands.forEach((b, bi) => { for (let k = 1; k < b.pts.length; k++) segs.push([b.pts[k - 1], b.pts[k], bi]); });
