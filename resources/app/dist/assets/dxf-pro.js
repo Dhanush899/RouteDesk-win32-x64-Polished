@@ -356,7 +356,7 @@
     getLayer('0');
     Object.keys(layerTable).forEach(getLayer);
 
-    const polys = [], fills = [], texts = [], points = [];
+    const polys = [], fills = [], texts = [], points = [], circles = [];
     const skippedTypes = {};
     let truncated = false, drawnModel = 0;
 
@@ -446,7 +446,8 @@
           break;
         }
         case 'ARC': pushPoly(ocs(arcPts(...pt(e.center), num(e.radius), num(e.startAngle), num(e.endAngle), step)), false, li, col, st, ctx); break;
-        case 'CIRCLE': pushPoly(ocs(arcPts(...pt(e.center), num(e.radius), 0, TAU, 2.25 * DEG)), false, li, col, st, ctx); break;
+        case 'CIRCLE': { const c0 = ocs([pt(e.center)])[0], cw = ap(ctx.m, c0[0], c0[1]); circles.push({ x: cw[0], y: cw[1], r: num(e.radius) * Math.hypot(ctx.m[0], ctx.m[1]) }); }
+          pushPoly(ocs(arcPts(...pt(e.center), num(e.radius), 0, TAU, 2.25 * DEG)), false, li, col, st, ctx); break;
         case 'ELLIPSE': {
           const c = pt(e.center), a = pt(e.majorAxisEndPoint), ratio = num(e.axisRatio, 1);
           let s = num(e.startAngle, 0), t = num(e.endAngle, TAU);
@@ -596,23 +597,56 @@
         tags.splice(i, 1);
         const arr = tagIndex.get(r.id); if (arr) { const k = arr.indexOf(r); if (k >= 0) arr.splice(k, 1); }
       }
-      /* S tags are either a signal foot or a shunt foot. Read the signal name beside the post: S## = signal, SH### = shunt
-         (a post carrying both counts as a signal). No clear name close by -> 'S?' (not sure); mark those by right-click. */
+      /* S tags are either a signal foot or a shunt foot. Primary clue = the symbol on the post the tag's arrow leads to:
+         lamp circles (touching equal circles) = signal, a quarter-disc with dots and no lamps = shunt (a post carrying both is a signal).
+         Second clue = the signal name beside the post (S## signal, SH### shunt). If the clues disagree or none is clear -> 'S?' (not sure). */
       {
-        const nameRe = /^(SH|S)\s?\d+[A-Za-z]?$/i, names = [];
-        for (const t of texts) {
-          if (t.lines.length !== 1) continue;
-          const sv = String(t.lines[0]).trim();
-          if (nameRe.test(sv)) names.push({ x: t.x, y: t.y, h: t.h || fallbackH, sh: /^SH/i.test(sv) });
-        }
-        for (const r of tags) {
-          if (r.type !== 'S') continue;
-          r.base = 'S';
-          let n0 = null, bd = Infinity;
-          for (const n of names) { const dd = Math.hypot(n.x - r.x, n.y - r.y); if (dd < bd) { bd = dd; n0 = n; } }
-          if (!n0 || bd > 22 * (r.size || fallbackH)) { r.type = r.auto = 'S?'; continue; }
-          const row = names.filter(n => Math.abs(n.y - n0.y) < n0.h * 1.2 && Math.abs(n.x - n0.x) < n0.h * 25);
-          r.type = r.auto = row.some(n => !n.sh) ? 'S' : 'SH';
+        const sTags = tags.filter(r => r.type === 'S');
+        if (sTags.length) {
+          const sizes2 = tags.map(r => r.size).sort((a, b) => a - b), u = (sizes2[sizes2.length >> 1] || fallbackH) / 1.5;
+          const keyOf = (x, y, c) => Math.floor(x / c) + ',' + Math.floor(y / c);
+          const gridOf = (arr, c) => { const g = new Map(); arr.forEach((q, i) => { const k = keyOf(q.x, q.y, c); (g.get(k) || g.set(k, []).get(k)).push(i); }); return g; };
+          const near = (g, x, y, c, fn) => { const gx = Math.floor(x / c), gy = Math.floor(y / c); for (let ax = gx - 1; ax <= gx + 1; ax++) for (let ay = gy - 1; ay <= gy + 1; ay++) { const a2 = g.get(ax + ',' + ay); if (a2) for (const i of a2) fn(i); } };
+          const makeUF = n => { const p = Array.from({ length: n }, (_, i) => i); const f = i => { while (p[i] !== i) { p[i] = p[p[i]]; i = p[i]; } return i; }; return { f, u: (a, b) => { p[f(a)] = f(b); } }; };
+          const syms = [];
+          // lamp groups: two or more touching circles of equal radius
+          const big = circles.filter(c => c.r >= 0.8 * u), bc = 10 * u, bg = gridOf(big, bc), bu = makeUF(big.length);
+          big.forEach((c, i) => near(bg, c.x, c.y, bc, j => { if (j < i) { const k = big[j]; if (Math.abs(c.r - k.r) < 0.05 * u && Math.abs(Math.hypot(c.x - k.x, c.y - k.y) - 2 * c.r) < 0.25 * c.r) bu.u(i, j); } }));
+          const lg = new Map(); big.forEach((c, i) => { const k = bu.f(i); (lg.get(k) || lg.set(k, []).get(k)).push(c); });
+          for (const v of lg.values()) if (v.length >= 2) syms.push({ k: 'L', x: v.reduce((a, c) => a + c.x, 0) / v.length, y: v.reduce((a, c) => a + c.y, 0) / v.length });
+          // shunt symbol: a few small dots close together
+          const sm = circles.filter(c => c.r >= 0.27 * u && c.r <= 0.47 * u), sc = 3 * u, sg = gridOf(sm, sc), su = makeUF(sm.length);
+          sm.forEach((c, i) => near(sg, c.x, c.y, sc, j => { if (j < i && Math.hypot(c.x - sm[j].x, c.y - sm[j].y) < 3 * u) su.u(i, j); }));
+          const dg = new Map(); sm.forEach((c, i) => { const k = su.f(i); (dg.get(k) || dg.set(k, []).get(k)).push(c); });
+          for (const v of dg.values()) if (v.length >= 2) syms.push({ k: 'D', x: v.reduce((a, c) => a + c.x, 0) / v.length, y: v.reduce((a, c) => a + c.y, 0) / v.length });
+          // posts = symbols in a row (lamps, calling-on circle, disc), tag -> nearest post, one tag per post
+          const pc = 17.3 * u, pg = gridOf(syms, pc), pu = makeUF(syms.length);
+          syms.forEach((q, i) => near(pg, q.x, q.y, pc, j => { if (j < i && Math.hypot(q.x - syms[j].x, q.y - syms[j].y) <= pc) pu.u(i, j); }));
+          const posts = new Map(); syms.forEach((q, i) => { const k = pu.f(i); (posts.get(k) || posts.set(k, []).get(k)).push(q); });
+          const postArr = [...posts.values()], pairs = [], reach = 40 * u;
+          sTags.forEach((r, ti) => postArr.forEach((ps, pi) => { let md = Infinity; for (const q of ps) { const dd = Math.hypot(q.x - r.x, q.y - r.y); if (dd < md) md = dd; } if (md <= reach) pairs.push([md, ti, pi]); }));
+          pairs.sort((a, b) => a[0] - b[0]);
+          const tu = new Set(), pused = new Set(), sym = new Map();
+          for (const [, ti, pi] of pairs) { if (tu.has(ti) || pused.has(pi)) continue; tu.add(ti); pused.add(pi); sym.set(ti, postArr[pi].some(q => q.k === 'L') ? 'S' : 'SH'); }
+          // names
+          const nameRe = /^(SH|S)\s?\d+[A-Za-z]?$/i, names = [];
+          for (const t of texts) {
+            if (t.lines.length !== 1) continue;
+            const sv = String(t.lines[0]).trim();
+            if (nameRe.test(sv)) names.push({ x: t.x, y: t.y, h: t.h || fallbackH, sh: /^SH/i.test(sv) });
+          }
+          sTags.forEach((r, ti) => {
+            r.base = 'S';
+            let n0 = null, bd = Infinity;
+            for (const n of names) { const dd = Math.hypot(n.x - r.x, n.y - r.y); if (dd < bd) { bd = dd; n0 = n; } }
+            let nv = null;
+            if (n0 && bd <= 22 * (r.size || fallbackH)) {
+              const row = names.filter(n => Math.hypot(n.x - n0.x, n.y - n0.y) < n0.h * 25 && (Math.abs(n.y - n0.y) < n0.h * 1.2 || Math.abs(n.x - n0.x) < n0.h * 1.2));
+              nv = row.some(n => !n.sh) ? 'S' : 'SH';
+            }
+            const sv = sym.get(ti) || null;
+            r.type = r.auto = sv ? (sv === 'SH' && nv === 'S' ? 'S?' : sv) : (nv || 'S?');
+          });
         }
       }
       for (const r of tags) { const k = r.type || '?'; tagTypes[k] = (tagTypes[k] || 0) + 1; }
