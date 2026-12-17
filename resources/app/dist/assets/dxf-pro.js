@@ -562,6 +562,14 @@
         pairs.sort((a, b) => a[0] - b[0]);
         for (const [, ti, li] of pairs) { if (tags[ti].type || lets[li].used) continue; tags[ti].type = lets[li].c; lets[li].used = true; }
       }
+      /* the same R number also appears in the tag-ID table (no type letter); the real tag on the layout wins, the table copy is dropped */
+      const typedIds = new Set(tags.filter(r => r.type).map(r => r.id));
+      for (let i = tags.length - 1; i >= 0; i--) {
+        const r = tags[i];
+        if (r.type || !typedIds.has(r.id)) continue;
+        tags.splice(i, 1);
+        const arr = tagIndex.get(r.id); if (arr) { const k = arr.indexOf(r); if (k >= 0) arr.splice(k, 1); }
+      }
       for (const r of tags) { const k = r.type || '?'; tagTypes[k] = (tagTypes[k] || 0) + 1; }
     }
 
@@ -1136,8 +1144,8 @@
         goTo(x, y, z) { E.zt = null; E.view = { cx: x, cy: y, scale: E.fit * z }; report(); schedule(); },
         focusTag(id) {
           const list = pr.current.scene.tagIndex.get(id); if (!list || !list.length) return false;
-          const r = list[0], want = 16 / Math.max(r.size, 1e-12);
-          E.zt = null; E.view = { cx: r.x, cy: r.y, scale: Math.max(E.view.scale, Math.min(want, E.fit * 4000)) };
+          const r = list.find(q => q.type) || list[0], want = 7 / Math.max(r.size, 1e-12);
+          E.zt = null; E.view = { cx: r.x, cy: r.y, scale: Math.min(want, E.fit * 4000) };
           E.pulse = { x: r.x, y: r.y, t0: performance.now() };
           report(); schedule(); return true;
         }
