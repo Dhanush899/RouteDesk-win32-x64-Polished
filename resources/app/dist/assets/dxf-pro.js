@@ -106,21 +106,42 @@
     constructor() { this.ForEntityName = 'HATCH'; }
     parseEntity(scanner, curr) {
       const e = { type: 'HATCH', loops: [], solid: false };
-      let mode = 'head', path = null, edge = null;
-      const closePath = () => { if (path && path.pts.length > 1) e.loops.push(path.pts); path = null; edge = null; };
+      let mode = 'head', path = null, edge = null, grad = false, gcol, gaci;
+      const closePath = () => {
+        if (path && path.poly === false && path.edges && path.edges.length) {
+          const ed = path.edges.slice(), ends = x => [x[0], x[x.length - 1]];
+          const near = (p, skip) => { let b = Infinity; ed.forEach((o, k) => { if (k === skip) return; for (const q of ends(o.seg)) b = Math.min(b, Math.hypot(p[0] - q[0], p[1] - q[1])); }); return b; };
+          // a clockwise arc can be written with mirrored angles: use whichever reading meets its neighbours
+          ed.forEach((o, k) => { if (o.alt) { const f = c => { const e2 = ends(c); return near(e2[0], k) + near(e2[1], k); }; if (f(o.alt) + 1e-9 < f(o.seg)) o.seg = o.alt; } });
+          // join the edges end to end whatever direction each was written in
+          const rest = ed.map(o => o.seg), loop = rest.shift().slice();
+          while (rest.length) {
+            const cur = loop[loop.length - 1]; let bi = 0, bd = Infinity, rev = false;
+            rest.forEach((sg, k) => { const d0 = Math.hypot(sg[0][0] - cur[0], sg[0][1] - cur[1]), d1 = Math.hypot(sg[sg.length - 1][0] - cur[0], sg[sg.length - 1][1] - cur[1]); if (d0 < bd) { bd = d0; bi = k; rev = false; } if (d1 < bd) { bd = d1; bi = k; rev = true; } });
+            const sg = rest.splice(bi, 1)[0]; for (const q of (rev ? sg.slice().reverse() : sg)) loop.push(q);
+          }
+          path.pts = loop;
+        }
+        if (path && path.pts.length > 1) {
+          const pp = path.pts; let per = 0; for (let i = 1; i < pp.length; i++) per += Math.hypot(pp[i][0] - pp[i - 1][0], pp[i][1] - pp[i - 1][1]);
+          if (Math.hypot(pp[0][0] - pp[pp.length - 1][0], pp[0][1] - pp[pp.length - 1][1]) > 0.03 * per) e.open = true;   // the edges do not close up: do not trust it as a fill
+          e.loops.push(pp);
+        }
+        path = null; edge = null;
+      };
       const finishEdge = () => {
         if (!edge || !path) return;
         const E = edge; edge = null;
         let seg = [];
         if (E.t === 1) seg = [[E.x, E.y], [E.x2, E.y2]];
-        else if (E.t === 2) { const a0 = E.a0 * DEG, a1 = E.a1 * DEG; seg = E.ccw === 0 ? arcPts(E.x, E.y, E.r, -a1, -a0, 1.5 * DEG).reverse() : arcPts(E.x, E.y, E.r, a0, a1, 1.5 * DEG); }
+        else if (E.t === 2) { const a0 = E.a0 * DEG, a1 = E.a1 * DEG; if (E.ccw === 0) { seg = arcPts(E.x, E.y, E.r, -a1, -a0, 1.5 * DEG).reverse(); path.edges.push({ seg, alt: arcPts(E.x, E.y, E.r, a0, a1, 1.5 * DEG) }); return; } seg = arcPts(E.x, E.y, E.r, a0, a1, 1.5 * DEG); }
         else if (E.t === 3) {
           const ratio = E.ratio || 1; let s = E.a0 * DEG, t = E.a1 * DEG; if (E.ccw === 0) { const k = s; s = -t; t = -k; }
           while (t <= s) t += TAU;
           const n = Math.max(16, Math.ceil((t - s) / (2 * DEG)));
           for (let i = 0; i <= n; i++) { const u = s + (t - s) * i / n, co = Math.cos(u), si = Math.sin(u); seg.push([E.x + E.mx * co - E.my * ratio * si, E.y + E.my * co + E.mx * ratio * si]); }
-        } else if (E.t === 4) seg = E.ctrl.length > 1 ? E.ctrl : [];
-        for (const q of seg) path.pts.push(q);
+        } else if (E.t === 4) seg = E.ctrl.length > 1 ? splinePts({ controlPoints: E.ctrl.map(q => ({ x: q[0], y: q[1] })), knotValues: E.knots, degreeOfSplineCurve: E.deg }) : (E.fit.length > 1 ? E.fit : []);
+        if (seg.length > 1) path.edges.push({ seg });
       };
       for (curr = scanner.next(); !scanner.isEOF() && curr.code !== 0; curr = scanner.next()) {
         const c = curr.code, v = curr.value;
@@ -129,10 +150,16 @@
         if (c === 62) { e.colorIndex = v; continue; }
         if (c === 420) { e.color = v; continue; }
         if (c === 67) { e.inPaperSpace = v !== 0; continue; }
+        if (c === 450) { grad = v === 1; continue; }
+        if (grad && c === 421 && gcol === undefined) { gcol = v; continue; }
+        if (grad && c === 63 && gaci === undefined) { gaci = v; continue; }
         if (mode === 'head') { if (c === 70) e.solid = v === 1; if (c === 91) mode = 'paths'; continue; }
         if (mode === 'after') continue;
-        if (c === 97) { finishEdge(); closePath(); mode = 'after'; continue; }
-        if (c === 92) { finishEdge(); closePath(); path = { poly: (v & 2) !== 0, pts: [], bulge: false, closed: true, vs: [] }; continue; }
+        if (c === 97) {
+          if (edge && edge.t === 4 && !edge.fitSeen) { edge.fitSeen = true; continue; }   // a spline edge writes its own fit-point count with code 97
+          finishEdge(); closePath(); mode = 'after'; continue;
+        }
+        if (c === 92) { finishEdge(); closePath(); path = { poly: (v & 2) !== 0, pts: [], edges: [], bulge: false, closed: true, vs: [] }; continue; }
         if (!path) continue;
         if (path.poly) {
           if (c === 72) path.bulge = v !== 0;
@@ -147,15 +174,16 @@
           continue;
         }
         if (c === 93) continue;
-        if (c === 72) { finishEdge(); edge = { t: v, x: 0, y: 0, x2: 0, y2: 0, r: 0, a0: 0, a1: 0, ccw: 1, ratio: 1, mx: 0, my: 0, ctrl: [] }; continue; }
+        if (c === 72) { finishEdge(); edge = { t: v, x: 0, y: 0, x2: 0, y2: 0, r: 0, a0: 0, a1: 0, ccw: 1, ratio: 1, mx: 0, my: 0, ctrl: [], fit: [], knots: [], deg: 3 }; continue; }
         if (!edge) continue;
-        if (edge.t === 4) { if (c === 10) edge.ctrl.push([v, 0]); else if (c === 20 && edge.ctrl.length) edge.ctrl[edge.ctrl.length - 1][1] = v; continue; }
+        if (edge.t === 4) { if (c === 10) edge.ctrl.push([v, 0]); else if (c === 20 && edge.ctrl.length) edge.ctrl[edge.ctrl.length - 1][1] = v; else if (c === 40) edge.knots.push(v); else if (c === 94) edge.deg = v; else if (c === 11) edge.fit.push([v, 0]); else if (c === 21 && edge.fit.length) edge.fit[edge.fit.length - 1][1] = v; continue; }
         if (c === 10) edge.x = v; else if (c === 20) edge.y = v;
         else if (c === 11) { edge.x2 = v; edge.mx = v; } else if (c === 21) { edge.y2 = v; edge.my = v; }
         else if (c === 40) { edge.r = v; edge.ratio = v; }
         else if (c === 50) edge.a0 = v; else if (c === 51) edge.a1 = v; else if (c === 73) edge.ccw = v;
       }
       finishEdge(); closePath();
+      if (grad) { if (gcol !== undefined) { e.color = gcol; e.colorIndex = undefined; } else if (gaci !== undefined) { e.colorIndex = gaci; } }
       return e;
     }
   }
@@ -409,12 +437,13 @@
         case 'LEADER': { const v = (e.vertices || []).map(pt); if (v.length > 1) pushPoly(v, false, li, col, st, ctx); break; }
         case 'HATCH': {
           const loops = (e.loops || []).filter(l => l.length > 2);
+          if (e.open) { for (const l of loops) pushPoly(l, false, li, col, st, ctx); break; }
           {
             const wl = loops.map(l => l.map(q => ap(ctx.m, q[0], q[1])));
             if (wl.length) {
               const bb = [Infinity, Infinity, -Infinity, -Infinity];
               for (const l of wl) for (const q of l) { if (q[0] < bb[0]) bb[0] = q[0]; if (q[1] < bb[1]) bb[1] = q[1]; if (q[0] > bb[2]) bb[2] = q[0]; if (q[1] > bb[3]) bb[3] = q[1]; }
-              fills.push({ pts: wl[0], loops: wl, li, col, bb, alpha: e.solid ? 1 : 0.16 }); layers[li].count++;
+              fills.push({ pts: wl[0], loops: wl, li, col, bb, alpha: (e.solid || bandLike(wl)) ? 1 : 0.16 }); layers[li].count++;
             }
           }
           break;
@@ -549,6 +578,15 @@
     return { scene, labels, tags };
   }
 
+
+  /* a long, thin hatch is a track band whatever its pattern: draw it solid so it never looks missing */
+  function bandLike(wl) {
+    if (wl.length !== 1) return false;
+    const l = wl[0]; let a = 0, per = 0;
+    for (let i = 0; i < l.length; i++) { const p = l[i], q = l[(i + 1) % l.length]; a += p[0] * q[1] - q[0] * p[1]; per += Math.hypot(q[0] - p[0], q[1] - p[1]); }
+    a = Math.abs(a) / 2; if (!(a > 0) || !(per > 0)) return false;
+    const w = 2 * a / per; return (per / 2 - w) / w >= 2.5;
+  }
 
   /* ------------------------------------------------------------------ track centrelines from filled bands */
   function bandCentreline(loop) {
