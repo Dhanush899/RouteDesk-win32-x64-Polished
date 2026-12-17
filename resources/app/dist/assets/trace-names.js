@@ -60,6 +60,30 @@
     }, shown);
   }
 
-  var api = { get: get, set: set, format: format, Label: Label, bump: null };
+  /* small right-click menu: items = [{label, run, danger}] */
+  function menu(ev, items) {
+    var old = document.getElementById('routedesk-ctx'); if (old) old.remove();
+    var dark = !!document.querySelector('.theme-dark');
+    var m = document.createElement('div'); m.id = 'routedesk-ctx';
+    m.style.cssText = 'position:fixed;z-index:99999;min-width:150px;padding:4px;border-radius:8px;font:13px system-ui,Segoe UI,Arial,sans-serif;box-shadow:0 6px 22px rgba(0,0,0,.28);border:1px solid ' + (dark ? '#344351' : '#d5dce2') + ';background:' + (dark ? '#1b2733' : '#fff') + ';color:' + (dark ? '#dce4eb' : '#2a3947');
+    var close = function () { m.remove(); document.removeEventListener('pointerdown', away, true); document.removeEventListener('keydown', esc, true); window.removeEventListener('blur', close); };
+    var away = function (e) { if (!m.contains(e.target)) close(); };
+    var esc = function (e) { if (e.key === 'Escape') close(); };
+    items.forEach(function (it) {
+      var b = document.createElement('button'); b.type = 'button'; b.textContent = it.label;
+      b.style.cssText = 'display:block;width:100%;text-align:left;padding:7px 10px;border:0;border-radius:5px;background:transparent;cursor:pointer;font:inherit;color:' + (it.danger ? '#d92d20' : 'inherit');
+      b.onmouseenter = function () { b.style.background = dark ? '#243342' : '#f1f4f7'; };
+      b.onmouseleave = function () { b.style.background = 'transparent'; };
+      b.onclick = function () { close(); it.run(); };
+      m.appendChild(b);
+    });
+    document.body.appendChild(m);
+    var w = m.offsetWidth, h = m.offsetHeight;
+    m.style.left = Math.max(4, Math.min(ev.clientX, window.innerWidth - w - 4)) + 'px';
+    m.style.top = Math.max(4, Math.min(ev.clientY, window.innerHeight - h - 4)) + 'px';
+    document.addEventListener('pointerdown', away, true); document.addEventListener('keydown', esc, true); window.addEventListener('blur', close);
+  }
+
+  var api = { get: get, set: set, format: format, Label: Label, menu: menu, bump: null };
   window.RouteDeskNames = api;
 })();
