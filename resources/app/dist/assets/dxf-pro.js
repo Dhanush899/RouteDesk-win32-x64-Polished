@@ -1291,7 +1291,7 @@
             h('b', { className: 'dxfpro-tagbadge' }, k),
             h('span', { className: 'dxfpro-layer-name', title: name }, name),
             h('em', null, (scene.tagTypes && scene.tagTypes[k]) || 0)))),
-        h('div', { className: 'dxfpro-panel-note' }, 'Only ticked tag types are listed, traced, counted and exported. Unticked ones are dimmed. S / SH is read from the signal name beside the post; fix any wrong one by right-clicking the tag in the R-NUMBER TAGS list.')),
+        h('div', { className: 'dxfpro-panel-note' }, 'Only ticked tag types are listed, traced, counted and exported. Unticked ones are dimmed. S / SH is read from the post symbol (lamps = signal, quarter-disc only = shunt), then the signal name; fix any wrong one by right-clicking the tag in the R-NUMBER TAGS list.')),
       panel && h('div', { className: 'dxfpro-panel', onPointerDown: stop, onClick: stop, onWheel: stop },
         h('div', { className: 'dxfpro-panel-head' },
           h('b', null, 'Layers'),
