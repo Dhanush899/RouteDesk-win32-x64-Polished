@@ -995,6 +995,7 @@
 
       activeView = {
         zoomBy(f) { easeZoom(E.w / 2, E.h / 2, f); },
+        goTo(x, y, z) { E.zt = null; E.view = { cx: x, cy: y, scale: E.fit * z }; report(); schedule(); },
         focusTag(id) {
           const list = pr.current.scene.tagIndex.get(id); if (!list || !list.length) return false;
           const r = list[0], want = 16 / Math.max(r.size, 1e-12);
@@ -1076,6 +1077,7 @@
     focusTag: id => !!(activeView && activeView.focusTag(id)),
     zoomBy: f => { if (activeView) activeView.zoomBy(f); },
     _band: bandCentreline,
+    goTo: (x, y, z) => { if (activeView) activeView.goTo(x, y, z); },
     View
   };
 })();
