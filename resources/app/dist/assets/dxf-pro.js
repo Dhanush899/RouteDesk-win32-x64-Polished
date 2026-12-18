@@ -567,6 +567,7 @@
 
     /* tag type = the letter printed beside each R tag in its flag (N S T G X L A); each letter serves one tag, nearest pairs first */
     const tagTypes = {};
+    let postInfo = null;
     {
       const TYPES = 'NSTGXLA', lets = [];
       for (const t of texts) {
@@ -602,7 +603,7 @@
          Second clue = the signal name beside the post (S## signal, SH### shunt). If the clues disagree or none is clear -> 'S?' (not sure). */
       {
         const sTags = tags.filter(r => r.type === 'S');
-        if (sTags.length) {
+        if (sTags.length || circles.length > 5) {
           const sizes2 = tags.map(r => r.size).sort((a, b) => a - b), u = (sizes2[sizes2.length >> 1] || fallbackH) / 1.5;
           const keyOf = (x, y, c) => Math.floor(x / c) + ',' + Math.floor(y / c);
           const gridOf = (arr, c) => { const g = new Map(); arr.forEach((q, i) => { const k = keyOf(q.x, q.y, c); (g.get(k) || g.set(k, []).get(k)).push(i); }); return g; };
@@ -624,7 +625,7 @@
           syms.forEach((q, i) => near(pg, q.x, q.y, pc, j => { if (j < i && Math.hypot(q.x - syms[j].x, q.y - syms[j].y) <= pc) pu.u(i, j); }));
           const posts = new Map(); syms.forEach((q, i) => { const k = pu.f(i); (posts.get(k) || posts.set(k, []).get(k)).push(q); });
           const postArr = [...posts.values()], pairs = [], reach = 60 * u;
-          Filt.debug = { syms, postArr, u };
+          Filt.debug = { syms, postArr, u }; postInfo = { postArr, u };
           /* the arrow always leaves the flag on the side opposite the R-number label, so only look for the post on that side */
           const sideOf = r => {
             if (r.lx === undefined) return null;
@@ -689,6 +690,59 @@
         }
       }
       for (const r of tags) { const k = r.type || '?'; tagTypes[k] = (tagTypes[k] || 0) + 1; }
+    }
+
+    /* two layers of their own for the signal posts: SIGNALS (lamp circles) and SHUNT SIGNALS (quarter-disc with dots, no lamps).
+       Each post takes the small drawing items around its symbols: stems, circles, discs, lamp fills and its name label. */
+    if (postInfo && postInfo.postArr.length) {
+      const u = postInfo.u, M = 9 * u, lblRe = /^[A-Z]{1,2}\s?\d{1,4}[A-Za-z]?$/i;
+      const reg = [];
+      for (const ps of postInfo.postArr) {
+        const hasL = ps.some(q => q.k === 'L'), hasD = ps.some(q => q.k === 'D');
+        if (!hasL && !hasD) continue;
+        let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity, cx = 0, cy = 0;
+        for (const q of ps) { if (q.x < x0) x0 = q.x; if (q.x > x1) x1 = q.x; if (q.y < y0) y0 = q.y; if (q.y > y1) y1 = q.y; cx += q.x; cy += q.y; }
+        reg.push({ x0: x0 - M, y0: y0 - M, x1: x1 + M, y1: y1 + M, cx: cx / ps.length, cy: cy / ps.length, sig: hasL });
+      }
+      if (reg.length) {
+        const cell = 40 * u, grid = new Map();
+        reg.forEach((r, i) => { for (let gx = Math.floor(r.x0 / cell); gx <= Math.floor(r.x1 / cell); gx++) for (let gy = Math.floor(r.y0 / cell); gy <= Math.floor(r.y1 / cell); gy++) { const k = gx + ',' + gy; (grid.get(k) || grid.set(k, []).get(k)).push(i); } });
+        const pick = (bx0, by0, bx1, by1, needInside) => {
+          const mx = (bx0 + bx1) / 2, my = (by0 + by1) / 2, list = grid.get(Math.floor(mx / cell) + ',' + Math.floor(my / cell));
+          let best = null, bd = Infinity;
+          if (list) for (const i of list) {
+            const r = reg[i];
+            const ok = needInside ? (mx >= r.x0 && mx <= r.x1 && my >= r.y0 && my <= r.y1) : (bx1 >= r.x0 && bx0 <= r.x1 && by1 >= r.y0 && by0 <= r.y1);
+            if (!ok) continue;
+            const dd = Math.hypot(mx - r.cx, my - r.cy); if (dd < bd) { bd = dd; best = r; }
+          }
+          return best;
+        };
+        let sigLi = -1, shLi = -1;
+        const move = (item, r) => {
+          const old = item.li;
+          let to;
+          if (r.sig) { if (sigLi < 0) sigLi = layers.push({ name: 'ALL SIGNALS', color: 0xd92d20, off: false, count: 0 }) - 1; to = sigLi; }
+          else { if (shLi < 0) shLi = layers.push({ name: 'ALL SHUNT SIGNALS', color: 0x2563eb, off: false, count: 0 }) - 1; to = shLi; }
+          if (layers[old]) layers[old].count = Math.max(0, layers[old].count - 1);
+          item.li = to; layers[to].count++;
+        };
+        for (const q of polys) {
+          if (q.dim) continue;
+          const w = q.bb[2] - q.bb[0], hgt = q.bb[3] - q.bb[1];
+          if (Math.hypot(w, hgt) > 45 * u) continue;
+          const r = pick(q.bb[0], q.bb[1], q.bb[2], q.bb[3], false); if (r) move(q, r);
+        }
+        for (const q of fills) {
+          const w = q.bb[2] - q.bb[0], hgt = q.bb[3] - q.bb[1];
+          if (Math.max(w, hgt) > 8 * u || Math.max(w, hgt) > 1.4 * Math.max(Math.min(w, hgt), 1e-9)) continue;     // small and round: lamp fills
+          const r = pick(q.bb[0], q.bb[1], q.bb[2], q.bb[3], true); if (r) move(q, r);
+        }
+        for (const t of texts) {
+          if (t.tags || t.lines.length !== 1 || !lblRe.test(String(t.lines[0]).trim())) continue;
+          const r = pick(t.x, t.y, t.x, t.y, true); if (r) move(t, r);
+        }
+      }
     }
 
     /* a layer of its own for the N tags, e.g. (N-124), so they can be switched on and off like the S TAG layer */
