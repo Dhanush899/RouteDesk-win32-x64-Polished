@@ -313,11 +313,20 @@
     /* signal / shunt marks the user made by right-click, remembered per drawing file */
     kinds: (() => { try { return JSON.parse(localStorage.getItem('routedesk-tag-kinds') || '{}') || {}; } catch (e) { return {}; } })(),
     scene: null, file: '',
+    rehome(sc) {
+      if (!sc.tagItems || !sc.sigShLi) return;
+      for (const it of sc.tagItems) {
+        const t = it.tagRec.type, to = t === 'S' ? sc.sigShLi.sig : t === 'SH' ? sc.sigShLi.sh : it.li0;
+        if (to === undefined || to < 0 || it.li === to) continue;
+        if (sc.layers[it.li]) sc.layers[it.li].count = Math.max(0, sc.layers[it.li].count - 1);
+        it.li = to; sc.layers[to].count++;
+      }
+    },
     recount(sc) { const c = {}; for (const r of sc.tags) { const k = r.type || '?'; c[k] = (c[k] || 0) + 1; } sc.tagTypes = c; },
     applyKinds(sc, file) {
       Filt.scene = sc; Filt.file = file || '';
       for (const r of sc.tags) if (r.base) r.type = Filt.kinds[Filt.file + '|' + r.id] || r.auto;
-      Filt.recount(sc);
+      Filt.recount(sc); Filt.rehome(sc);
     },
     mark(id, kind) {
       const k = Filt.file + '|' + id;
@@ -568,12 +577,13 @@
     /* tag type = the letter printed beside each R tag in its flag (N S T G X L A); each letter serves one tag, nearest pairs first */
     const tagTypes = {};
     let postInfo = null;
+    const sigShLi = { sig: -1, sh: -1 }, tagItems = [];
     {
       const TYPES = 'NSTGXLA', lets = [];
       for (const t of texts) {
         if (t.lines.length !== 1) continue;
         const sv = String(t.lines[0]).trim().toUpperCase();
-        if (sv.length === 1 && TYPES.indexOf(sv) >= 0) lets.push({ x: t.x, y: t.y, c: sv, rot: t.rot || 0, used: false });
+        if (sv.length === 1 && TYPES.indexOf(sv) >= 0) lets.push({ x: t.x, y: t.y, c: sv, rot: t.rot || 0, t, used: false });
       }
       if (lets.length && tags.length) {
         const sizes = tags.map(r => r.size).sort((a, b) => a - b);
@@ -588,7 +598,7 @@
           }
         });
         pairs.sort((a, b) => a[0] - b[0]);
-        for (const [, ti, li] of pairs) { if (tags[ti].type || lets[li].used) continue; tags[ti].type = lets[li].c; tags[ti].lx = lets[li].x; tags[ti].ly = lets[li].y; tags[ti].lrot = lets[li].rot; lets[li].used = true; }
+        for (const [, ti, li] of pairs) { if (tags[ti].type || lets[li].used) continue; tags[ti].type = lets[li].c; tags[ti].lx = lets[li].x; tags[ti].ly = lets[li].y; tags[ti].lrot = lets[li].rot; tags[ti].lt = lets[li].t; lets[li].used = true; }
       }
       /* the same R number also appears in the tag-ID table (no type letter); the real tag on the layout wins, the table copy is dropped */
       const typedIds = new Set(tags.filter(r => r.type).map(r => r.id));
@@ -704,6 +714,10 @@
         for (const q of ps) { if (q.x < x0) x0 = q.x; if (q.x > x1) x1 = q.x; if (q.y < y0) y0 = q.y; if (q.y > y1) y1 = q.y; cx += q.x; cy += q.y; }
         reg.push({ x0: x0 - M, y0: y0 - M, x1: x1 + M, y1: y1 + M, cx: cx / ps.length, cy: cy / ps.length, sig: hasL });
       }
+        const sigL = () => { if (sigShLi.sig < 0) sigShLi.sig = layers.push({ name: 'ALL SIGNALS', color: 0xd92d20, off: false, count: 0 }) - 1; return sigShLi.sig; };
+        const shL = () => { if (sigShLi.sh < 0) sigShLi.sh = layers.push({ name: 'ALL SHUNT SIGNALS', color: 0x2563eb, off: false, count: 0 }) - 1; return sigShLi.sh; };
+        const setLi = (item, to) => { const old = item.li; if (old === to) return; if (layers[old]) layers[old].count = Math.max(0, layers[old].count - 1); item.li = to; layers[to].count++; };
+        const move = (item, r) => setLi(item, r.sig ? sigL() : shL());
       if (reg.length) {
         const cell = 40 * u, grid = new Map();
         reg.forEach((r, i) => { for (let gx = Math.floor(r.x0 / cell); gx <= Math.floor(r.x1 / cell); gx++) for (let gy = Math.floor(r.y0 / cell); gy <= Math.floor(r.y1 / cell); gy++) { const k = gx + ',' + gy; (grid.get(k) || grid.set(k, []).get(k)).push(i); } });
@@ -717,15 +731,6 @@
             const dd = Math.hypot(mx - r.cx, my - r.cy); if (dd < bd) { bd = dd; best = r; }
           }
           return best;
-        };
-        let sigLi = -1, shLi = -1;
-        const move = (item, r) => {
-          const old = item.li;
-          let to;
-          if (r.sig) { if (sigLi < 0) sigLi = layers.push({ name: 'ALL SIGNALS', color: 0xd92d20, off: false, count: 0 }) - 1; to = sigLi; }
-          else { if (shLi < 0) shLi = layers.push({ name: 'ALL SHUNT SIGNALS', color: 0x2563eb, off: false, count: 0 }) - 1; to = shLi; }
-          if (layers[old]) layers[old].count = Math.max(0, layers[old].count - 1);
-          item.li = to; layers[to].count++;
         };
         for (const q of polys) {
           if (q.dim) continue;
@@ -742,6 +747,26 @@
           if (t.tags || t.lines.length !== 1 || !lblRe.test(String(t.lines[0]).trim())) continue;
           const r = pick(t.x, t.y, t.x, t.y, true); if (r) move(t, r);
         }
+      }
+      /* the tag attached to each post (flag, arrow head, letter, R-number, its box and elevation) goes with it */
+      sigL(); shL();
+      const tc = 30 * u, cellOf = (x, y) => Math.floor(x / tc) + ',' + Math.floor(y / tc), gP = new Map(), gF = new Map(), gT = new Map();
+      const addG = (g, x, y, it) => { const k = cellOf(x, y); (g.get(k) || g.set(k, []).get(k)).push(it); };
+      for (const q of polys) if (!q.dim && Math.hypot(q.bb[2] - q.bb[0], q.bb[3] - q.bb[1]) <= 10 * u) addG(gP, (q.bb[0] + q.bb[2]) / 2, (q.bb[1] + q.bb[3]) / 2, q);
+      for (const q of fills) if (Math.hypot(q.bb[2] - q.bb[0], q.bb[3] - q.bb[1]) <= 6 * u) addG(gF, (q.bb[0] + q.bb[2]) / 2, (q.bb[1] + q.bb[3]) / 2, q);
+      for (const t of texts) addG(gT, t.x, t.y, t);
+      const around = (g, x, y, fn) => { const gx = Math.floor(x / tc), gy = Math.floor(y / tc); for (let ax = gx - 1; ax <= gx + 1; ax++) for (let ay = gy - 1; ay <= gy + 1; ay++) { const a = g.get(ax + ',' + ay); if (a) for (const it of a) fn(it); } };
+      const own = new Set(), elevRe = /^\d{3,4}\.\d{3}$/;
+      const take = (it, r) => { if (own.has(it)) return; own.add(it); it.tagRec = r; it.li0 = it.li; tagItems.push(it); };
+      for (const r of tags) {
+        if (!r.base || r.lx === undefined) continue;
+        around(gP, r.lx, r.ly, q => { const cx = (q.bb[0] + q.bb[2]) / 2, cy = (q.bb[1] + q.bb[3]) / 2; if (Math.hypot(cx - r.lx, cy - r.ly) <= 5 * u || Math.hypot(cx - r.x, cy - r.y) <= 6 * u) take(q, r); });
+        around(gF, r.lx, r.ly, q => { const cx = (q.bb[0] + q.bb[2]) / 2, cy = (q.bb[1] + q.bb[3]) / 2; if (Math.hypot(cx - r.lx, cy - r.ly) <= 4 * u) take(q, r); });
+        if (r.lt) take(r.lt, r);
+        around(gT, r.x, r.y, t => {
+          if (t.tags && t.tags.some(g => g.rec === r)) { take(t, r); return; }
+          if (!t.tags && t.lines.length === 1 && elevRe.test(String(t.lines[0]).trim()) && Math.hypot(t.x - r.x, t.y - r.y) <= 9 * u) take(t, r);
+        });
       }
     }
 
@@ -782,7 +807,7 @@
 
     const scene = {
       kind: 'dxf-pro', bounds, viewBounds, fullBounds, layers, groups: [...groupMap.values()], polys, fills, points, texts,
-      tags, tagTypes, tagIndex, labels, notDrawn, truncated, drawnPolys: drawnModel,
+      tags, tagTypes, tagIndex, labels, notDrawn, tagItems, sigShLi, truncated, drawnPolys: drawnModel,
       lines: [], polylines: [], circles: [], _traceCache: new Map()
     };
     let cachedEntities = null;
