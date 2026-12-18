@@ -978,6 +978,7 @@
     const [panel, setPanel] = useState(false);
     const [fpanel, setFpanel] = useState(false);
     const [listType, setListType] = useState(null);
+    const [dropKey, setDropKey] = useState(null), [moveMsg, setMoveMsg] = useState('');
     const [findText, setFindText] = useState(''), [findMsg, setFindMsg] = useState('');
     const findTag = (text, next) => {
       const raw = String(text).trim().toUpperCase();
@@ -1351,7 +1352,7 @@
           h('button', { type: 'button', className: 'dxfpro-link', onClick: () => setOff(new Set(fTypes.map(x => x[0]))) }, 'None'),
           h('button', { type: 'button', className: 'dxfpro-link', onClick: () => setFpanel(false), 'aria-label': 'Close filter' }, '×')),
         h('div', { className: 'dxfpro-layers' }, fTypes.map(([k, name]) =>
-          h('label', { key: k, className: 'dxfpro-layer', title: 'Double-click to list all ' + name + 's', onDoubleClick: ev => { ev.preventDefault(); setListType(k); } },
+          h('label', { key: k, 'data-fkey': k, className: 'dxfpro-layer' + (dropKey === k ? ' dxfpro-drop' : ''), title: 'Double-click to list all ' + name + 's', onDoubleClick: ev => { ev.preventDefault(); setListType(k); } },
             h('input', { type: 'checkbox', checked: !off.has(k), onChange: () => { const n = new Set(off); n.has(k) ? n.delete(k) : n.add(k); setOff(n); } }),
             h('b', { className: 'dxfpro-tagbadge' }, k),
             h('span', { className: 'dxfpro-layer-name', title: name }, name),
@@ -1378,14 +1379,42 @@
         const row = fTypes.find(x => x[0] === listType) || [listType, listType];
         const recs = scene.tags.filter(r => (r.type || '?') === listType).slice().sort((a, b) => parseInt(a.id.slice(2), 10) - parseInt(b.id.slice(2), 10));
         const go = r => { E.found = r; if (activeView && activeView.focusRec) activeView.focusRec(r); schedule(); };
+        const startDrag = (ev, r) => {
+          if (ev.button !== 0) return; ev.preventDefault();
+          const st = { x0: ev.clientX, y0: ev.clientY, moved: false, key: null }; let ghost = null;
+          const mv = e => {
+            if (!st.moved && Math.hypot(e.clientX - st.x0, e.clientY - st.y0) > 5) {
+              st.moved = true;
+              ghost = document.createElement('div'); ghost.textContent = r.id;
+              ghost.style.cssText = 'position:fixed;z-index:99999;pointer-events:none;padding:4px 10px;border-radius:6px;font:700 13px Consolas,system-ui,sans-serif;color:#fff;box-shadow:0 6px 18px rgba(0,0,0,.35);background:' + (r.base ? '#2563eb' : '#6b7885');
+              document.body.appendChild(ghost);
+            }
+            if (!st.moved) return;
+            ghost.style.left = (e.clientX + 14) + 'px'; ghost.style.top = (e.clientY + 14) + 'px';
+            const el = document.elementFromPoint(e.clientX, e.clientY), row = el && el.closest ? el.closest('[data-fkey]') : null;
+            st.key = row ? row.getAttribute('data-fkey') : null; setDropKey(r.base && ['S', 'SH', 'S?'].indexOf(st.key) >= 0 ? st.key : null);
+          };
+          const up = () => {
+            window.removeEventListener('pointermove', mv); window.removeEventListener('pointerup', up); window.removeEventListener('pointercancel', up);
+            if (ghost) ghost.remove(); setDropKey(null);
+            if (!st.moved) { go(r); return; }
+            if (!st.key) return;
+            const nm = (fTypes.find(x => x[0] === st.key) || [st.key, st.key]);
+            if (!r.base) { setMoveMsg(r.id + ' is not an S tag, so it cannot be moved.'); return; }
+            if (['S', 'SH', 'S?'].indexOf(st.key) < 0) { setMoveMsg('Drop it on the S, SH or S? row.'); return; }
+            if (r.type === st.key) { setMoveMsg(r.id + ' is already in ' + nm[1] + '.'); return; }
+            Filt.mark(r.id, st.key); setMoveMsg(r.id + ' moved to ' + nm[0] + ' · ' + nm[1] + '.');
+          };
+          window.addEventListener('pointermove', mv); window.addEventListener('pointerup', up); window.addEventListener('pointercancel', up);
+        };
         return h('div', { className: 'dxfpro-panel dxfpro-taglist', onPointerDown: stop, onClick: stop, onWheel: stop },
           h('div', { className: 'dxfpro-panel-head' },
             h('b', null, row[0] + ' · ' + row[1] + '  (' + recs.length + ')'),
             h('span', { className: 'dxfpro-spacer' }),
             h('button', { type: 'button', className: 'dxfpro-link', onClick: () => { try { navigator.clipboard.writeText(recs.map(r => r.id).join(',')); } catch (e) { /* ignore */ } } }, 'Copy'),
             h('button', { type: 'button', className: 'dxfpro-link', onClick: () => setListType(null), 'aria-label': 'Close list' }, '×')),
-          h('div', { className: 'dxfpro-chips' }, recs.length ? recs.map((r, i) => h('button', { key: i, type: 'button', className: 'dxfpro-chip', title: 'Show ' + r.id + ' in the drawing', onClick: () => go(r) }, r.id)) : h('span', { className: 'dxfpro-panel-note' }, 'No tags of this type.')),
-          h('div', { className: 'dxfpro-panel-note' }, 'Click a tag to find it in the drawing.'));
+          h('div', { className: 'dxfpro-chips' }, recs.length ? recs.map((r, i) => h('button', { key: i, type: 'button', className: 'dxfpro-chip' + (r.base ? ' movable' : ''), title: 'Click: show ' + r.id + ' in the drawing' + (r.base ? '. Drag onto the S / SH row to move it.' : ''), onPointerDown: ev => startDrag(ev, r), onKeyDown: ev => { if (ev.key === 'Enter') go(r); } }, r.id)) : h('span', { className: 'dxfpro-panel-note' }, 'No tags of this type.')),
+          h('div', { className: 'dxfpro-panel-note' }, moveMsg || 'Click a tag to find it. Drag an S tag onto the Signal / Shunt row in the filter to move it.'));
       })(),
       h('div', { className: 'dxfpro-hud' },
         h('span', { ref: infoRef }, '100%'), h('span', { className: 'dxfpro-sep' }, '·'),

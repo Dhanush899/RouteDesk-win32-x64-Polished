@@ -53,3 +53,8 @@
 .dxfpro-chip{padding:3px 7px;border:1px solid #c5d0da;border-radius:6px;background:transparent;color:inherit;font:inherit;font-size:11px;cursor:pointer}
 .dxfpro-chip:hover{background:#eef3f7}
 .theme-dark .dxfpro-chip:hover{background:#243342}
+
+.dxfpro-chip{touch-action:none;user-select:none}
+.dxfpro-chip.movable{cursor:grab}
+.dxfpro-drop{background:#dbeafe !important;outline:2px dashed #2563eb;outline-offset:-2px}
+.theme-dark .dxfpro-drop{background:#1e3a5f !important}
