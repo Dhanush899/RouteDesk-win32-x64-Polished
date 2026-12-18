@@ -84,6 +84,31 @@
     document.addEventListener('pointerdown', away, true); document.addEventListener('keydown', esc, true); window.addEventListener('blur', close);
   }
 
+  /* one Ctrl+Z history for the whole app: trace changes, removed / added tags, and tags moved between lists */
+  var U = window.RouteDeskUndo = {
+    stack: [], toast: null,
+    push: function (e) { e.ts = Date.now(); U.stack.push(e); if (U.stack.length > 300) U.stack.shift(); },
+    dropLast: function (tag) { for (var i = U.stack.length - 1; i >= 0; i--) if (U.stack[i].tag === tag) { U.stack.splice(i, 1); return; } },
+    undo: function () {
+      var did = null;
+      while (U.stack.length && !did) {
+        var e = U.stack.pop(), ts = e.ts, labels = [];
+        try { if (e.run() !== false) labels.push(e.label); } catch (x) { /* skip */ }
+        // changes made in the same moment (e.g. deleting a trace and its tags) are undone together
+        while (U.stack.length && Math.abs(U.stack[U.stack.length - 1].ts - ts) < 120) { var n = U.stack.pop(); try { if (n.run() !== false) labels.push(n.label); } catch (x) { /* skip */ } }
+        if (labels.length) did = labels[0];
+      }
+      if (U.toast) { try { U.toast(did ? 'Undone: ' + did : 'Nothing to undo'); } catch (x) { /* ignore */ } }
+      return !!did;
+    }
+  };
+  window.addEventListener('keydown', function (ev) {
+    if (!(ev.ctrlKey || ev.metaKey) || ev.shiftKey || ev.altKey || String(ev.key).toLowerCase() !== 'z') return;
+    var el = ev.target, tag = el && el.tagName ? el.tagName.toLowerCase() : '';
+    if (tag === 'input' || tag === 'textarea' || tag === 'select' || (el && el.isContentEditable)) return;
+    ev.preventDefault(); U.undo();
+  }, true);
+
   var api = { get: get, set: set, format: format, Label: Label, menu: menu, bump: null };
   window.RouteDeskNames = api;
 })();

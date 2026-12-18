@@ -328,8 +328,9 @@
       for (const r of sc.tags) if (r.base) r.type = Filt.kinds[Filt.file + '|' + r.id] || r.auto;
       Filt.recount(sc); Filt.rehome(sc);
     },
-    mark(id, kind) {
-      const k = Filt.file + '|' + id;
+    mark(id, kind, noUndo) {
+      const k = Filt.file + '|' + id, was = Filt.kinds[k], file = Filt.file;
+      if (!noUndo && window.RouteDeskUndo) window.RouteDeskUndo.push({ tag: 'K', label: 'tag move ' + id, run: () => { if (Filt.file !== file) return false; Filt.mark(id, was || null, true); } });
       if (kind) Filt.kinds[k] = kind; else delete Filt.kinds[k];
       try { localStorage.setItem('routedesk-tag-kinds', JSON.stringify(Filt.kinds)); } catch (e) { /* ignore */ }
       if (Filt.scene) Filt.applyKinds(Filt.scene, Filt.file);
