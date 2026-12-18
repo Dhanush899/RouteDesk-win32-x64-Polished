@@ -41,3 +41,9 @@
 
 .dxfpro-tagbadge{display:inline-flex;align-items:center;justify-content:center;width:18px;height:18px;border-radius:4px;background:#e8eef3;border:1px solid #c5d0da;font-size:11px;flex:0 0 18px}
 .theme-dark .dxfpro-tagbadge{background:#243342;border-color:#3a4b5b}
+
+.dxfpro-find{position:absolute;top:56px;left:14px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;max-width:min(380px,60%);padding:4px 6px;border:1px solid #d5dce2;border-radius:8px;background:rgba(255,255,255,.96);box-shadow:0 3px 12px #23374a22;font-size:11px;color:#2a3947}
+.theme-dark .dxfpro-find{background:rgba(27,39,51,.96);border-color:#344351;color:#dce4eb}
+.dxfpro-find-input{width:150px;padding:5px 8px;border:1px solid #c5d0da;border-radius:6px;font:inherit;font-size:12px;background:transparent;color:inherit}
+.dxfpro-find-msg{font-size:11px}
+.dxfpro-find-msg.bad{color:#d92d20}

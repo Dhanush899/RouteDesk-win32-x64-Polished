@@ -572,7 +572,7 @@
       for (const t of texts) {
         if (t.lines.length !== 1) continue;
         const sv = String(t.lines[0]).trim().toUpperCase();
-        if (sv.length === 1 && TYPES.indexOf(sv) >= 0) lets.push({ x: t.x, y: t.y, c: sv, used: false });
+        if (sv.length === 1 && TYPES.indexOf(sv) >= 0) lets.push({ x: t.x, y: t.y, c: sv, rot: t.rot || 0, used: false });
       }
       if (lets.length && tags.length) {
         const sizes = tags.map(r => r.size).sort((a, b) => a - b);
@@ -587,7 +587,7 @@
           }
         });
         pairs.sort((a, b) => a[0] - b[0]);
-        for (const [, ti, li] of pairs) { if (tags[ti].type || lets[li].used) continue; tags[ti].type = lets[li].c; lets[li].used = true; }
+        for (const [, ti, li] of pairs) { if (tags[ti].type || lets[li].used) continue; tags[ti].type = lets[li].c; tags[ti].lx = lets[li].x; tags[ti].ly = lets[li].y; tags[ti].lrot = lets[li].rot; lets[li].used = true; }
       }
       /* the same R number also appears in the tag-ID table (no type letter); the real tag on the layout wins, the table copy is dropped */
       const typedIds = new Set(tags.filter(r => r.type).map(r => r.id));
@@ -610,24 +610,63 @@
           const makeUF = n => { const p = Array.from({ length: n }, (_, i) => i); const f = i => { while (p[i] !== i) { p[i] = p[p[i]]; i = p[i]; } return i; }; return { f, u: (a, b) => { p[f(a)] = f(b); } }; };
           const syms = [];
           // lamp groups: two or more touching circles of equal radius
-          const big = circles.filter(c => c.r >= 0.8 * u), bc = 10 * u, bg = gridOf(big, bc), bu = makeUF(big.length);
+          const big = circles.filter(c => c.r >= 1.2 * u), bc = 10 * u, bg = gridOf(big, bc), bu = makeUF(big.length);
           big.forEach((c, i) => near(bg, c.x, c.y, bc, j => { if (j < i) { const k = big[j]; if (Math.abs(c.r - k.r) < 0.05 * u && Math.abs(Math.hypot(c.x - k.x, c.y - k.y) - 2 * c.r) < 0.25 * c.r) bu.u(i, j); } }));
           const lg = new Map(); big.forEach((c, i) => { const k = bu.f(i); (lg.get(k) || lg.set(k, []).get(k)).push(c); });
           for (const v of lg.values()) if (v.length >= 2) syms.push({ k: 'L', x: v.reduce((a, c) => a + c.x, 0) / v.length, y: v.reduce((a, c) => a + c.y, 0) / v.length });
           // shunt symbol: a few small dots close together
-          const sm = circles.filter(c => c.r >= 0.27 * u && c.r <= 0.47 * u), sc = 3 * u, sg = gridOf(sm, sc), su = makeUF(sm.length);
-          sm.forEach((c, i) => near(sg, c.x, c.y, sc, j => { if (j < i && Math.hypot(c.x - sm[j].x, c.y - sm[j].y) < 3 * u) su.u(i, j); }));
+          const sm = circles.filter(c => c.r >= 0.4 * u && c.r <= 0.7 * u), sc = 4.5 * u, sg = gridOf(sm, sc), su = makeUF(sm.length);
+          sm.forEach((c, i) => near(sg, c.x, c.y, sc, j => { if (j < i && Math.hypot(c.x - sm[j].x, c.y - sm[j].y) < 4.5 * u) su.u(i, j); }));
           const dg = new Map(); sm.forEach((c, i) => { const k = su.f(i); (dg.get(k) || dg.set(k, []).get(k)).push(c); });
-          for (const v of dg.values()) if (v.length >= 2) syms.push({ k: 'D', x: v.reduce((a, c) => a + c.x, 0) / v.length, y: v.reduce((a, c) => a + c.y, 0) / v.length });
+          for (const v of dg.values()) if (v.length >= 2) syms.push({ k: v.length >= 3 ? 'D' : 'G', x: v.reduce((a, c) => a + c.x, 0) / v.length, y: v.reduce((a, c) => a + c.y, 0) / v.length });
           // posts = symbols in a row (lamps, calling-on circle, disc), tag -> nearest post, one tag per post
-          const pc = 17.3 * u, pg = gridOf(syms, pc), pu = makeUF(syms.length);
+          const pc = 26 * u, pg = gridOf(syms, pc), pu = makeUF(syms.length);
           syms.forEach((q, i) => near(pg, q.x, q.y, pc, j => { if (j < i && Math.hypot(q.x - syms[j].x, q.y - syms[j].y) <= pc) pu.u(i, j); }));
           const posts = new Map(); syms.forEach((q, i) => { const k = pu.f(i); (posts.get(k) || posts.set(k, []).get(k)).push(q); });
-          const postArr = [...posts.values()], pairs = [], reach = 40 * u;
-          sTags.forEach((r, ti) => postArr.forEach((ps, pi) => { let md = Infinity; for (const q of ps) { const dd = Math.hypot(q.x - r.x, q.y - r.y); if (dd < md) md = dd; } if (md <= reach) pairs.push([md, ti, pi]); }));
+          const postArr = [...posts.values()], pairs = [], reach = 60 * u;
+          Filt.debug = { syms, postArr, u };
+          /* the arrow always leaves the flag on the side opposite the R-number label, so only look for the post on that side */
+          const sideOf = r => {
+            if (r.lx === undefined) return null;
+            let nx = -Math.sin(r.lrot), ny = Math.cos(r.lrot); const dl = (r.x - r.lx) * nx + (r.y - r.ly) * ny;
+            if (Math.abs(dl) < 0.3 * u) return null;
+            if (dl < 0) { nx = -nx; ny = -ny; }
+            return { nx, ny };
+          };
+          const verdictOf = ps => ps.some(q => q.k === 'D') && !ps.some(q => q.k === 'L') ? 'SH' : 'S';
+          const vmap = new Map();     // (tag, post-side) -> verdict from the symbols on the arrow's side only
+          sTags.forEach((r, ti) => {
+            const sd = sideOf(r), bit = sd ? ((sd.nx + 0.37 * sd.ny) >= 0 ? 1 : 0) : 2;
+            postArr.forEach((ps, pi) => {
+              let md = Infinity; const vs = [];
+              for (const q of ps) {
+                if (sd && (q.x - r.lx) * sd.nx + (q.y - r.ly) * sd.ny > 0.5 * u) continue;
+                vs.push(q); const dd = Math.hypot(q.x - r.x, q.y - r.y); if (dd < md) md = dd;
+              }
+              if (vs.length && md <= reach) { const item = pi * 3 + bit; pairs.push([md, ti, item]); vmap.set(ti * 1e6 + item, verdictOf(vs)); }
+            });
+          });
+          const unsure = new Set();        // two different posts almost equally close: cannot tell which one the arrow leads to
+          sTags.forEach((r, ti) => {
+            const mine = pairs.filter(q => q[1] === ti).sort((a, b) => a[0] - b[0]);
+            if (mine.length > 1 && mine[1][0] <= mine[0][0] * 1.3 + u && vmap.get(ti * 1e6 + mine[0][2]) !== vmap.get(ti * 1e6 + mine[1][2])) unsure.add(ti);
+          });
           pairs.sort((a, b) => a[0] - b[0]);
           const tu = new Set(), pused = new Set(), sym = new Map();
-          for (const [, ti, pi] of pairs) { if (tu.has(ti) || pused.has(pi)) continue; tu.add(ti); pused.add(pi); sym.set(ti, postArr[pi].some(q => q.k === 'L') ? 'S' : 'SH'); }
+          const asg = new Map(), cost = new Map(pairs.map(q => [q[1] * 1e6 + q[2], q[0]]));
+          for (const [, ti, pi] of pairs) { if (tu.has(ti) || pused.has(pi)) continue; tu.add(ti); pused.add(pi); asg.set(ti, pi); }
+          // nearest-first can hand a tag its neighbour's post; swap two tags' posts while that makes the total distance shorter
+          for (let pass = 0; pass < 6; pass++) {
+            let changed = false; const ent = [...asg.entries()];
+            for (let a = 0; a < ent.length; a++) for (let b2 = a + 1; b2 < ent.length; b2++) {
+              const [t1, p1] = [ent[a][0], asg.get(ent[a][0])], [t2, p2] = [ent[b2][0], asg.get(ent[b2][0])];
+              const c12 = cost.get(t1 * 1e6 + p2), c21 = cost.get(t2 * 1e6 + p1);
+              if (c12 === undefined || c21 === undefined) continue;
+              if (c12 + c21 < cost.get(t1 * 1e6 + p1) + cost.get(t2 * 1e6 + p2) - 1e-9) { asg.set(t1, p2); asg.set(t2, p1); changed = true; }
+            }
+            if (!changed) break;
+          }
+          asg.forEach((item, ti) => sym.set(ti, vmap.get(ti * 1e6 + item)));
           // names
           const nameRe = /^(SH|S)\s?\d+[A-Za-z]?$/i, names = [];
           for (const t of texts) {
@@ -644,7 +683,7 @@
               const row = names.filter(n => Math.hypot(n.x - n0.x, n.y - n0.y) < n0.h * 25 && (Math.abs(n.y - n0.y) < n0.h * 1.2 || Math.abs(n.x - n0.x) < n0.h * 1.2));
               nv = row.some(n => !n.sh) ? 'S' : 'SH';
             }
-            const sv = sym.get(ti) || null;
+            const sv = unsure.has(ti) ? null : (sym.get(ti) || null);
             r.type = r.auto = sv ? (sv === 'SH' && nv === 'S' ? 'S?' : sv) : (nv || 'S?');
           });
         }
@@ -938,6 +977,21 @@
     const [mono, setMono] = useState(false);
     const [panel, setPanel] = useState(false);
     const [fpanel, setFpanel] = useState(false);
+    const [findText, setFindText] = useState(''), [findMsg, setFindMsg] = useState('');
+    const findTag = (text, next) => {
+      const raw = String(text).trim().toUpperCase();
+      if (!raw) { E.found = null; E.findKey = ''; setFindMsg(''); schedule(); return; }
+      const digits = raw.replace(/^R\s*-?\s*/, '');
+      let ids = [...scene.tagIndex.keys()].filter(id => scene.tagIndex.get(id).length);
+      let hit = ids.filter(id => id === 'R-' + digits);
+      if (!hit.length) hit = ids.filter(id => id.indexOf(digits) >= 0).sort((a, b) => parseInt(a.slice(2), 10) - parseInt(b.slice(2), 10));
+      const recs = []; hit.forEach(id => scene.tagIndex.get(id).forEach(r => recs.push(r)));
+      if (!recs.length) { E.found = null; E.findKey = ''; setFindMsg('Not found'); schedule(); return; }
+      E.findIdx = (E.findKey === raw && next) ? ((E.findIdx || 0) + 1) % recs.length : 0; E.findKey = raw;
+      const r = recs[E.findIdx]; E.found = r;
+      setFindMsg(r.id + ' · ' + Filt.label(r) + (recs.length > 1 ? '  (' + (E.findIdx + 1) + '/' + recs.length + ', Enter = next)' : ''));
+      if (activeView && activeView.focusRec) activeView.focusRec(r);
+    };
     const [off, setOffState] = useState(() => new Set(Filt.off));
     const setOff = n => { Filt.set(n); setOffState(n); };
     const [, tick] = useState(0);
@@ -1124,6 +1178,7 @@
       /* selected tag and focus pulse */
       const ring = (wx, wy, r, color, wd) => { const sx = (wx - cx) * scale + hw, sy = hh - (wy - cy) * scale; ctx.strokeStyle = color; ctx.lineWidth = wd; ctx.beginPath(); ctx.arc(sx, sy, r, 0, TAU); ctx.stroke(); };
       if (p.selected && sc.tagIndex.has(p.selected)) for (const r of sc.tagIndex.get(p.selected)) ring(r.x, r.y, Math.max(12, r.size * scale * 1.6), '#f59e0b', 2.5);
+      if (E.found) ring(E.found.x, E.found.y, Math.max(14, E.found.size * scale * 1.8), '#2563eb', 3);
       if (E.pulse) {
         const age = (performance.now() - E.pulse.t0) / 1600;
         if (age < 1) { ring(E.pulse.x, E.pulse.y, 14 + age * 40, 'rgba(245,158,11,' + (1 - age).toFixed(2) + ')', 3); schedule(); } else E.pulse = null;
@@ -1226,7 +1281,10 @@
         goTo(x, y, z) { E.zt = null; E.view = { cx: x, cy: y, scale: E.fit * z }; report(); schedule(); },
         focusTag(id) {
           const list = pr.current.scene.tagIndex.get(id); if (!list || !list.length) return false;
-          const r = list.find(q => q.type) || list[0], want = 7 / Math.max(r.size, 1e-12);
+          return activeView.focusRec(list.find(q => q.type) || list[0]);
+        },
+        focusRec(r) {
+          const want = 7 / Math.max(r.size, 1e-12);
           E.zt = null; E.view = { cx: r.x, cy: r.y, scale: Math.min(want, E.fit * 4000) };
           E.pulse = { x: r.x, y: r.y, t0: performance.now() };
           report(); schedule(); return true;
@@ -1241,7 +1299,7 @@
     }, []);
 
     /* new drawing */
-    useEffect(() => { E.sceneFor = scene; Filt.applyKinds(scene, props.file); setHidden(initialHidden(scene)); setFpanel(false); if (Filt.off.size) setOff(new Set()); fitTo(false); }, [scene]);
+    useEffect(() => { E.sceneFor = scene; E.found = null; setFindMsg(''); setFindText(''); Filt.applyKinds(scene, props.file); setHidden(initialHidden(scene)); setFpanel(false); if (Filt.off.size) setOff(new Set()); fitTo(false); }, [scene]);
     useEffect(() => { if (Filt.scene === scene && Filt.file !== (props.file || '')) { Filt.applyKinds(scene, props.file); Filt.bump(); } }, [props.file]);
     useEffect(() => { schedule(); }, [hidden, showText, mono, off, props.traces, props.selected, props.tracing]);
     useEffect(() => { if (cvRef.current) cvRef.current.style.cursor = props.tracing ? 'crosshair' : 'grab'; }, [props.tracing]);
@@ -1269,6 +1327,12 @@
         h('div', { className: 'dxfpro-thumb', ref: el => { bars.current.ht = el; }, onPointerDown: barDown('h', true) })),
       h('div', { className: 'dxfpro-bar dxfpro-bar-v', onPointerDown: barDown('v', false), title: 'Scroll up / down' },
         h('div', { className: 'dxfpro-thumb', ref: el => { bars.current.vt = el; }, onPointerDown: barDown('v', true) })),
+      h('div', { className: 'dxfpro-find', onPointerDown: stop, onClick: stop, onWheel: stop },
+        h('input', { className: 'dxfpro-find-input', placeholder: 'Find tag, e.g. 930', value: findText, 'aria-label': 'Find a tag in the layout',
+          onChange: ev => { setFindText(ev.target.value); findTag(ev.target.value, false); },
+          onKeyDown: ev => { ev.stopPropagation(); if (ev.key === 'Enter') findTag(findText, true); else if (ev.key === 'Escape') { setFindText(''); findTag('', false); } } }),
+        findText && h('button', { type: 'button', className: 'dxfpro-link', 'aria-label': 'Clear search', onClick: () => { setFindText(''); findTag('', false); } }, '×'),
+        findMsg && h('span', { className: 'dxfpro-find-msg' + (findMsg === 'Not found' ? ' bad' : '') }, findMsg)),
       h('div', { className: 'dxfpro-tools', onPointerDown: stop, onClick: stop },
         btn('+', 'Zoom in (+)', () => easeZoom(E.w / 2, E.h / 2, 1.25)),
         btn('−', 'Zoom out (-)', () => easeZoom(E.w / 2, E.h / 2, 0.8)),
