@@ -47,3 +47,9 @@
 .dxfpro-find-input{width:150px;padding:5px 8px;border:1px solid #c5d0da;border-radius:6px;font:inherit;font-size:12px;background:transparent;color:inherit}
 .dxfpro-find-msg{font-size:11px}
 .dxfpro-find-msg.bad{color:#d92d20}
+
+.dxfpro-taglist{right:290px !important;width:230px}
+.dxfpro-chips{display:flex;flex-wrap:wrap;gap:4px;padding:8px;overflow:auto;min-height:60px}
+.dxfpro-chip{padding:3px 7px;border:1px solid #c5d0da;border-radius:6px;background:transparent;color:inherit;font:inherit;font-size:11px;cursor:pointer}
+.dxfpro-chip:hover{background:#eef3f7}
+.theme-dark .dxfpro-chip:hover{background:#243342}

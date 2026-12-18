@@ -977,6 +977,7 @@
     const [mono, setMono] = useState(false);
     const [panel, setPanel] = useState(false);
     const [fpanel, setFpanel] = useState(false);
+    const [listType, setListType] = useState(null);
     const [findText, setFindText] = useState(''), [findMsg, setFindMsg] = useState('');
     const findTag = (text, next) => {
       const raw = String(text).trim().toUpperCase();
@@ -1299,7 +1300,7 @@
     }, []);
 
     /* new drawing */
-    useEffect(() => { E.sceneFor = scene; E.found = null; setFindMsg(''); setFindText(''); Filt.applyKinds(scene, props.file); setHidden(initialHidden(scene)); setFpanel(false); if (Filt.off.size) setOff(new Set()); fitTo(false); }, [scene]);
+    useEffect(() => { E.sceneFor = scene; E.found = null; setFindMsg(''); setFindText(''); Filt.applyKinds(scene, props.file); setHidden(initialHidden(scene)); setFpanel(false); setListType(null); if (Filt.off.size) setOff(new Set()); fitTo(false); }, [scene]);
     useEffect(() => { if (Filt.scene === scene && Filt.file !== (props.file || '')) { Filt.applyKinds(scene, props.file); Filt.bump(); } }, [props.file]);
     useEffect(() => { schedule(); }, [hidden, showText, mono, off, props.traces, props.selected, props.tracing]);
     useEffect(() => { if (cvRef.current) cvRef.current.style.cursor = props.tracing ? 'crosshair' : 'grab'; }, [props.tracing]);
@@ -1341,7 +1342,7 @@
         btn('Text', 'Show or hide text', () => setShowText(v => !v), showText),
         btn('Colour', 'Layer colours or single colour', () => setMono(v => !v), !mono),
         btn('Layers ' + visibleCount + '/' + scene.layers.length, 'Show or hide layers', () => { setPanel(v => !v); setFpanel(false); }, panel),
-        btn('Filter ' + (fTypes.length - fOffCount) + '/' + fTypes.length, 'Choose which tag types are listed, traced and exported', () => { setFpanel(v => !v); setPanel(false); }, fpanel || fOffCount > 0)),
+        btn('Filter ' + (fTypes.length - fOffCount) + '/' + fTypes.length, 'Choose which tag types are listed, traced and exported', () => { setFpanel(v => !v); setPanel(false); setListType(null); }, fpanel || fOffCount > 0)),
       fpanel && h('div', { className: 'dxfpro-panel', onPointerDown: stop, onClick: stop, onWheel: stop },
         h('div', { className: 'dxfpro-panel-head' },
           h('b', null, 'Tag filter'),
@@ -1350,12 +1351,12 @@
           h('button', { type: 'button', className: 'dxfpro-link', onClick: () => setOff(new Set(fTypes.map(x => x[0]))) }, 'None'),
           h('button', { type: 'button', className: 'dxfpro-link', onClick: () => setFpanel(false), 'aria-label': 'Close filter' }, '×')),
         h('div', { className: 'dxfpro-layers' }, fTypes.map(([k, name]) =>
-          h('label', { key: k, className: 'dxfpro-layer' },
+          h('label', { key: k, className: 'dxfpro-layer', title: 'Double-click to list all ' + name + 's', onDoubleClick: ev => { ev.preventDefault(); setListType(k); } },
             h('input', { type: 'checkbox', checked: !off.has(k), onChange: () => { const n = new Set(off); n.has(k) ? n.delete(k) : n.add(k); setOff(n); } }),
             h('b', { className: 'dxfpro-tagbadge' }, k),
             h('span', { className: 'dxfpro-layer-name', title: name }, name),
             h('em', null, (scene.tagTypes && scene.tagTypes[k]) || 0)))),
-        h('div', { className: 'dxfpro-panel-note' }, 'Only ticked tag types are listed, traced, counted and exported. Unticked ones are dimmed. S / SH is read from the post symbol (lamps = signal, quarter-disc only = shunt), then the signal name; fix any wrong one by right-clicking the tag in the R-NUMBER TAGS list.')),
+        h('div', { className: 'dxfpro-panel-note' }, 'Double-click a row to list all its tags. Only ticked tag types are listed, traced, counted and exported. Unticked ones are dimmed. S / SH is read from the post symbol (lamps = signal, quarter-disc only = shunt), then the signal name; fix any wrong one by right-clicking the tag in the R-NUMBER TAGS list.')),
       panel && h('div', { className: 'dxfpro-panel', onPointerDown: stop, onClick: stop, onWheel: stop },
         h('div', { className: 'dxfpro-panel-head' },
           h('b', null, 'Layers'),
@@ -1373,6 +1374,19 @@
             h('em', null, l.count));
         })),
         h('div', { className: 'dxfpro-panel-note' }, 'Tracing ignores hidden layers. Hide frames, dimensions and title blocks so the route follows only the track.')),
+      fpanel && listType && (() => {
+        const row = fTypes.find(x => x[0] === listType) || [listType, listType];
+        const recs = scene.tags.filter(r => (r.type || '?') === listType).slice().sort((a, b) => parseInt(a.id.slice(2), 10) - parseInt(b.id.slice(2), 10));
+        const go = r => { E.found = r; if (activeView && activeView.focusRec) activeView.focusRec(r); schedule(); };
+        return h('div', { className: 'dxfpro-panel dxfpro-taglist', onPointerDown: stop, onClick: stop, onWheel: stop },
+          h('div', { className: 'dxfpro-panel-head' },
+            h('b', null, row[0] + ' · ' + row[1] + '  (' + recs.length + ')'),
+            h('span', { className: 'dxfpro-spacer' }),
+            h('button', { type: 'button', className: 'dxfpro-link', onClick: () => { try { navigator.clipboard.writeText(recs.map(r => r.id).join(',')); } catch (e) { /* ignore */ } } }, 'Copy'),
+            h('button', { type: 'button', className: 'dxfpro-link', onClick: () => setListType(null), 'aria-label': 'Close list' }, '×')),
+          h('div', { className: 'dxfpro-chips' }, recs.length ? recs.map((r, i) => h('button', { key: i, type: 'button', className: 'dxfpro-chip', title: 'Show ' + r.id + ' in the drawing', onClick: () => go(r) }, r.id)) : h('span', { className: 'dxfpro-panel-note' }, 'No tags of this type.')),
+          h('div', { className: 'dxfpro-panel-note' }, 'Click a tag to find it in the drawing.'));
+      })(),
       h('div', { className: 'dxfpro-hud' },
         h('span', { ref: infoRef }, '100%'), h('span', { className: 'dxfpro-sep' }, '·'),
         h('span', { ref: coordRef }, 'X –  Y –'),
