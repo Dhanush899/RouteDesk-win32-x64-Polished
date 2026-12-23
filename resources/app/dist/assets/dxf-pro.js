@@ -106,7 +106,7 @@
     constructor() { this.ForEntityName = 'HATCH'; }
     parseEntity(scanner, curr) {
       const e = { type: 'HATCH', loops: [], solid: false };
-      let mode = 'head', path = null, edge = null, grad = false, gcol, gaci;
+      let mode = 'head', path = null, edge = null, grad = false, gcol, gaci, nPaths = 1, done = 0;
       const closePath = () => {
         if (path && path.poly === false && path.edges && path.edges.length) {
           const ed = path.edges.slice(), ends = x => [x[0], x[x.length - 1]];
@@ -153,11 +153,11 @@
         if (c === 450) { grad = v === 1; continue; }
         if (grad && c === 421 && gcol === undefined) { gcol = v; continue; }
         if (grad && c === 63 && gaci === undefined) { gaci = v; continue; }
-        if (mode === 'head') { if (c === 70) e.solid = v === 1; if (c === 91) mode = 'paths'; continue; }
+        if (mode === 'head') { if (c === 70) e.solid = v === 1; if (c === 91) { mode = 'paths'; nPaths = v; } continue; }
         if (mode === 'after') continue;
         if (c === 97) {
           if (edge && edge.t === 4 && !edge.fitSeen) { edge.fitSeen = true; continue; }   // a spline edge writes its own fit-point count with code 97
-          finishEdge(); closePath(); mode = 'after'; continue;
+          finishEdge(); closePath(); if (++done >= nPaths) mode = 'after'; continue;      // 97 ends one boundary path; the hatch may have more
         }
         if (c === 92) { finishEdge(); closePath(); path = { poly: (v & 2) !== 0, pts: [], edges: [], bulge: false, closed: true, vs: [] }; continue; }
         if (!path) continue;
@@ -487,7 +487,15 @@
             if (wl.length) {
               const bb = [Infinity, Infinity, -Infinity, -Infinity];
               for (const l of wl) for (const q of l) { if (q[0] < bb[0]) bb[0] = q[0]; if (q[1] < bb[1]) bb[1] = q[1]; if (q[0] > bb[2]) bb[2] = q[0]; if (q[1] > bb[3]) bb[3] = q[1]; }
-              fills.push({ pts: wl[0], loops: wl, li, col, bb, alpha: (e.solid || bandLike(wl)) ? 1 : 0.16 }); layers[li].count++;
+              // a hatch made of separate pieces (no boundary inside another, e.g. the two halves of one track band): one fill per piece
+              const inLoop = (l, x, y) => { let c = false; for (let i = 0, j = l.length - 1; i < l.length; j = i++) { const a = l[i], b = l[j]; if ((a[1] > y) !== (b[1] > y) && x < (b[0] - a[0]) * (y - a[1]) / (b[1] - a[1]) + a[0]) c = !c; } return c; };
+              const apart = wl.length > 1 && wl.every((l, i) => wl.every((k, j) => i === j || !inLoop(k, l[0][0], l[0][1])));
+              if (apart) for (const l of wl) {
+                const b1 = [Infinity, Infinity, -Infinity, -Infinity];
+                for (const q of l) { if (q[0] < b1[0]) b1[0] = q[0]; if (q[1] < b1[1]) b1[1] = q[1]; if (q[0] > b1[2]) b1[2] = q[0]; if (q[1] > b1[3]) b1[3] = q[1]; }
+                fills.push({ pts: l, loops: [l], li, col, bb: b1, alpha: (e.solid || bandLike([l])) ? 1 : 0.16 }); layers[li].count++;
+              }
+              else { fills.push({ pts: wl[0], loops: wl, li, col, bb, alpha: (e.solid || bandLike(wl)) ? 1 : 0.16 }); layers[li].count++; }
             }
           }
           break;
@@ -679,6 +687,8 @@
             if (!changed) break;
           }
           asg.forEach((item, ti) => sym.set(ti, vmap.get(ti * 1e6 + item)));
+          // TagPos.rep: remember where the post each S tag leads to stands (signal id and above/below the track)
+          asg.forEach((item, ti) => { const ps = postArr[Math.floor(item / 3)]; if (ps && ps.length) sTags[ti].post = { x: ps.reduce((a, q) => a + q.x, 0) / ps.length, y: ps.reduce((a, q) => a + q.y, 0) / ps.length }; });
           // names
           const nameRe = /^(SH|S)\s?\d+[A-Za-z]?$/i, names = [];
           for (const t of texts) {
@@ -1502,10 +1512,370 @@
         (notDrawn || scene.truncated) && h('span', { className: 'dxfpro-warn', title: 'These object types are not drawn by RouteDesk' }, scene.truncated ? 'Very large drawing: partly shown' : 'Not drawn: ' + notDrawn)));
   }
 
+  /* ------------------------------------------------------------------ TagPos.rep
+     One line per tag of the marked trace:  tag | ABS | TIN | x | y | direction | signal id or 0 | 0 | 0
+     - ABS: the chainage printed beside the tag (1027.658 -> 1027658)
+     - TIN: the (N-xxx) label of the coloured track band the tag stands in; a tag drawn where two colours meet
+       takes the band that comes next in the direction of travel
+     - which way is nominal: the Nominal / Reverse arrows of the direction legend (top left corner); usually nominal =
+       left to right, reverse = right to left. No legend: nominal = left to right
+     - direction: 1 nominal, 2 reverse. The signals along the trace decide it: a signal on the left of the nominal way
+       (above the track when nominal runs left to right, below when it runs right to left) = nominal, on the other
+       side = reverse, both = bidirectional. Output: all reverse lines, a blank line, then all nominal lines
+     - signal id: the S / A signal on the post a signal tag leads to; shunt tags and all other tags get 0 */
+  const TP_TIN_RE = /^\(?\s*N\s*-\s*(\d+)[A-Za-z]?\s*\)?$/i;
+  const TP_ABS_RE = /^(\d{3,4})\.(\d{1,3})$/, TP_ABS1_RE = /ABS\s*1\s*[-:=\s]*(\d{3,4})\.(\d{1,3})/i;      // 'Abs1:-1026.561' (a tag with two chainages: Abs1 is used)
+  const TP_SIG_RE = /^(SH|S|A)\s?(\d{1,4})([A-SU-Z]?)$/i;
+
+  function tpPrepare(scene) {
+    if (scene._tagPos) return scene._tagPos;
+    const tags = scene.tags || [], texts = scene.texts || [], fills = scene.fills || [];
+    const sizes = tags.map(r => r.size).filter(v => v > 0).sort((a, b) => a - b), s = sizes[sizes.length >> 1] || 1;
+    const centre = (t, line) => {
+      const w = String(line).length * 0.62 * t.h, along = t.ha === 'c' ? 0 : t.ha === 'r' ? -w / 2 : w / 2;
+      const up = t.va === 't' ? -t.h / 2 : t.va === 'm' ? 0 : t.h / 2, c = Math.cos(t.rot || 0), sn = Math.sin(t.rot || 0);
+      return { x: t.x + along * c - up * sn, y: t.y + along * sn + up * c };
+    };
+    const one = [];
+    for (const t of texts) {
+      if (t.tags || !t.lines || !t.lines.length) continue;
+      t.lines.forEach(line => { const v = String(line).trim(); if (v) one.push({ v, ...centre(t, v) }); });
+    }
+    /* coloured track bands (grey / black / white fills are not TIN colours) */
+    const vivid = c => { const r = (c >> 16) & 255, g = (c >> 8) & 255, b = c & 255; return Math.max(r, g, b) - Math.min(r, g, b) >= 40; };
+    const bands = [];
+    for (const f of fills) {
+      if (!Number.isFinite(f.col) || !vivid(f.col)) continue;
+      for (const l of (f.loops && f.loops.length ? f.loops : [f.pts])) {
+        if (!l || l.length < 3 || !bandLike([l])) continue;
+        let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+        for (const p of l) { if (p[0] < x0) x0 = p[0]; if (p[0] > x1) x1 = p[0]; if (p[1] < y0) y0 = p[1]; if (p[1] > y1) y1 = p[1]; }
+        bands.push({ l, col: f.col, bb: [x0, y0, x1, y1], tin: null });
+      }
+    }
+    const inside = (l, x, y) => { let c = false; for (let i = 0, j = l.length - 1; i < l.length; j = i++) { const a = l[i], b = l[j]; if ((a[1] > y) !== (b[1] > y) && x < (b[0] - a[0]) * (y - a[1]) / (b[1] - a[1]) + a[0]) c = !c; } return c; };
+    const segD = (x, y, a, b) => { const dx = b[0] - a[0], dy = b[1] - a[1], L = dx * dx + dy * dy, k = L ? Math.max(0, Math.min(1, ((x - a[0]) * dx + (y - a[1]) * dy) / L)) : 0; return Math.hypot(x - a[0] - k * dx, y - a[1] - k * dy); };
+    const dist = (bd, x, y) => {
+      const b = bd.bb; if (x >= b[0] && x <= b[2] && y >= b[1] && y <= b[3] && inside(bd.l, x, y)) return 0;
+      let m = Infinity; for (let i = 0, j = bd.l.length - 1; i < bd.l.length; j = i++) { const d = segD(x, y, bd.l[j], bd.l[i]); if (d < m) m = d; } return m;
+    };
+    const boxD = (b, x, y) => Math.hypot(Math.max(b[0] - x, 0, x - b[2]), Math.max(b[1] - y, 0, y - b[3]));
+    const bandAt = (x, y, reach) => {
+      let best = null, bd = Infinity;
+      for (const b of bands) { if (boxD(b.bb, x, y) > Math.min(bd, reach)) continue; const d = dist(b, x, y); if (d < bd) { bd = d; best = b; } }
+      return bd <= reach ? best : null;
+    };
+    /* pieces of one colour that touch belong to the same TIN (main band, turnout legs) */
+    const tol = 2.2 * s, adj = bands.map(() => []);
+    for (let i = 0; i < bands.length; i++) for (let j = i + 1; j < bands.length; j++) {
+      const A = bands[i], B = bands[j];
+      if (A.col !== B.col || A.bb[0] > B.bb[2] + tol || B.bb[0] > A.bb[2] + tol || A.bb[1] > B.bb[3] + tol || B.bb[1] > A.bb[3] + tol) continue;
+      let hit = false;
+      for (const p of A.l) if (dist(B, p[0], p[1]) <= tol) { hit = true; break; }
+      if (!hit) for (const p of B.l) if (dist(A, p[0], p[1]) <= tol) { hit = true; break; }
+      if (hit) { adj[i].push(j); adj[j].push(i); }
+    }
+    /* each (N-xxx) label names the band it is written beside; the rest of a colour run takes the nearest label along it */
+    const queue = [];
+    for (const q of one) {
+      const m = q.v.match(TP_TIN_RE); if (!m) continue;
+      const b = bandAt(q.x, q.y, 8 * s); if (!b || b.tin) continue;
+      b.tin = m[1]; queue.push(b);
+    }
+    const idx = new Map(bands.map((b, i) => [b, i]));
+    for (let k = 0; k < queue.length; k++) for (const j of adj[idx.get(queue[k])]) if (!bands[j].tin) { bands[j].tin = queue[k].tin; queue.push(bands[j]); }
+    /* ABS: chainage text beside each tag, nearest pairs first, one text per tag */
+    const absOf = new Map(), pairs = [];
+    one.forEach((q, qi) => {
+      const m = q.v.match(TP_ABS_RE) || q.v.match(TP_ABS1_RE); if (!m) return;
+      const v = String(Number(m[1]) * 1000 + Number(m[2].padEnd(3, '0')));
+      tags.forEach(r => { const d = Math.hypot(q.x - r.x, q.y - r.y); if (d <= 7 * s) pairs.push([d, r, qi, v]); });
+    });
+    pairs.sort((a, b) => a[0] - b[0]);
+    const usedQ = new Set();
+    for (const [, r, qi, v] of pairs) { if (absOf.has(r) || usedQ.has(qi)) continue; absOf.set(r, v); usedQ.add(qi); }
+    /* signal names */
+    const sigs = [];
+    for (const q of one) { const m = q.v.match(TP_SIG_RE); if (m) sigs.push({ x: q.x, y: q.y, name: (m[1] + m[2] + m[3]).toUpperCase(), sh: /^SH$/i.test(m[1]) }); }
+    const sigOf = r => {
+      if (!r.post || !/^S\??$/.test(r.type || '')) return null;
+      let best = null, bd = Infinity;
+      for (const g of sigs) { if (g.sh) continue; const d = Math.hypot(g.x - r.post.x, g.y - r.post.y); if (d < bd) { bd = d; best = g; } }   // a post with a shunt and a main signal: the main one
+      return best && bd <= 16 * s ? best : null;
+    };
+    /* which way is nominal: the arrows of the Nominal / Reverse legend nearest the top left corner */
+    const legRe = /^(nominal|reverse)(\s+dir(ection)?\.?)?$/i, labs = [];
+    for (const t of texts) {
+      if (!t.lines || t.lines.length !== 1) continue;
+      const v = String(t.lines[0]).trim(); if (legRe.test(v)) labs.push({ nom: /^n/i.test(v), h: t.h, ...centre(t, v) });
+    }
+    let nom = 1, legend = 'no Nominal / Reverse legend found';
+    const legPairs = [];
+    for (const a of labs) if (a.nom) for (const b of labs) if (!b.nom && Math.hypot(a.x - b.x, a.y - b.y) < 40 * a.h) legPairs.push([a, b]);
+    legPairs.sort((p, q) => (p[0].x - p[0].y) - (q[0].x - q[0].y));
+    if (legPairs.length) {
+      const [nl, rl] = legPairs[0];
+      /* arrow head = small filled triangle beside the word; it points from the middle of its short side to its tip */
+      const headDx = lab => {
+        let best = null, bd = Infinity;
+        for (const f of fills) {
+          const b = f.bb, d = Math.hypot((b[0] + b[2]) / 2 - lab.x, (b[1] + b[3]) / 2 - lab.y);
+          if (d >= bd || d > 6 * lab.h || Math.max(b[2] - b[0], b[3] - b[1]) > 4 * lab.h) continue;
+          const v = []; for (const q of f.pts || []) if (!v.some(w => Math.hypot(w[0] - q[0], w[1] - q[1]) < 1e-6)) v.push(q);
+          if (v.length !== 3) continue;
+          let k = 0, m = Infinity;
+          for (let i = 0; i < 3; i++) { const a = v[(i + 1) % 3], c = v[(i + 2) % 3], L = Math.hypot(a[0] - c[0], a[1] - c[1]); if (L < m) { m = L; k = i; } }
+          bd = d; best = v[k][0] - (v[(k + 1) % 3][0] + v[(k + 2) % 3][0]) / 2;
+        }
+        return best;
+      };
+      const hn = headDx(nl), hr = headDx(rl);
+      if (hn && Math.abs(hn) > 1e-6) { nom = hn > 0 ? 1 : -1; legend = 'legend arrows'; }
+      else if (hr && Math.abs(hr) > 1e-6) { nom = hr > 0 ? -1 : 1; legend = 'legend arrows'; }
+      else if (Math.abs(nl.x - rl.x) > nl.h) { nom = nl.x > rl.x ? 1 : -1; legend = 'legend'; }
+    }
+    /* which way each tag points: its type letter sits in a small triangle, the apex is the way it points (TagPosDup.rep).
+       A letter in a square box (adjustment A, turnout T) has no direction: its duplicate keeps the same ABS */
+    const shp = new Map(), sc = 4 * s, sk = (x, y) => Math.floor(x / sc) + ',' + Math.floor(y / sc);
+    for (const q of scene.polys || []) {
+      const w = q.bb[2] - q.bb[0], h = q.bb[3] - q.bb[1];
+      if (q.dim || !q.p || w > 6 * s || h > 6 * s || w + h < 0.5 * s) continue;
+      const u = [];
+      for (let i = 0; i < q.p.length && u.length <= 4; i += 2) { const x = q.p[i], y = q.p[i + 1]; if (!u.some(v => Math.hypot(v[0] - x, v[1] - y) < 1e-3 * s)) u.push([x, y]); }
+      if (u.length !== 3 && u.length !== 4) continue;
+      const k = sk((q.bb[0] + q.bb[2]) / 2, (q.bb[1] + q.bb[3]) / 2);
+      (shp.get(k) || shp.set(k, []).get(k)).push({ u, bb: q.bb });
+    }
+    const pointOf = r => {      // { dx, dy } apex direction, 0 = square box, null = not found
+      if (!r || r.lx === undefined) return null;
+      const gx = Math.floor(r.lx / sc), gy = Math.floor(r.ly / sc), m = 0.3 * s;
+      let tri = null, box = false;
+      for (let ax = gx - 1; ax <= gx + 1; ax++) for (let ay = gy - 1; ay <= gy + 1; ay++) for (const q of shp.get(ax + ',' + ay) || []) {
+        if (r.lx < q.bb[0] - m || r.lx > q.bb[2] + m || r.ly < q.bb[1] - m || r.ly > q.bb[3] + m) continue;
+        if (q.u.length === 3) tri = tri || q.u; else box = true;
+      }
+      if (!tri) return box ? 0 : null;
+      let bi = 0, bl = Infinity;      // apex = the corner opposite the shortest side
+      for (let i = 0; i < 3; i++) { const a = tri[(i + 1) % 3], b = tri[(i + 2) % 3], l = Math.hypot(a[0] - b[0], a[1] - b[1]); if (l < bl) { bl = l; bi = i; } }
+      const a = tri[(bi + 1) % 3], b = tri[(bi + 2) % 3];
+      return { dx: tri[bi][0] - (a[0] + b[0]) / 2, dy: tri[bi][1] - (a[1] + b[1]) / 2 };
+    };
+    return (scene._tagPos = { s, bands, bandAt, absOf, sigOf, nom, legend, pointOf });
+  }
+
+  /* ------------------------------------------------------------------ TD workbook (optional) for page x / page y
+     Page#X / Page#Y are the tag's two 64-bit RFID memory pages: type, version, UID, ABS, TIN, station ID, section,
+     placement, duplicate and com-required fields for both directions, closed by a CRC-30. They are never worked out
+     from the layout: they are taken as they are from the TD workbook (.xlsx) when one is added (every sheet with
+     Page#X / Page#Y columns; the main tag row, not the duplicate). Without a workbook, or for a tag the workbook does
+     not list, the defaults x and y are written. */
+  let tdData = null;      // { name, map: Map(uid -> { x, y }), count }
+  const bumpApp = () => { try { if (window.RouteDeskNames && window.RouteDeskNames.bump) window.RouteDeskNames.bump(); } catch (e) { /* ignore */ } };
+
+  async function unzipText(u8, want) {
+    const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength), out = new Map(), dec = new TextDecoder();
+    let e = u8.length - 22;
+    while (e >= 0 && dv.getUint32(e, true) !== 0x06054b50) e--;
+    if (e < 0) throw new Error('This is not an .xlsx workbook.');
+    let p = dv.getUint32(e + 16, true);
+    for (let i = 0, n = dv.getUint16(e + 10, true); i < n && dv.getUint32(p, true) === 0x02014b50; i++) {
+      const method = dv.getUint16(p + 10, true), size = dv.getUint32(p + 20, true), nl = dv.getUint16(p + 28, true), off = dv.getUint32(p + 42, true);
+      const name = dec.decode(u8.subarray(p + 46, p + 46 + nl));
+      p += 46 + nl + dv.getUint16(p + 30, true) + dv.getUint16(p + 32, true);
+      if (!want(name)) continue;
+      const at = off + 30 + dv.getUint16(off + 26, true) + dv.getUint16(off + 28, true), raw = u8.subarray(at, at + size);
+      if (method !== 0 && method !== 8) continue;
+      const bytes = method === 0 ? raw : new Uint8Array(await new Response(new Blob([raw]).stream().pipeThrough(new DecompressionStream('deflate-raw'))).arrayBuffer());
+      out.set(name, dec.decode(bytes));
+    }
+    return out;
+  }
+
+  async function readTagData(file) {
+    const files = await unzipText(new Uint8Array(await file.arrayBuffer()), n => /^xl\/(workbook\.xml|_rels\/workbook\.xml\.rels|sharedStrings\.xml|worksheets\/[^/]+\.xml)$/i.test(n));
+    const doc = t => new DOMParser().parseFromString(t || '<x/>', 'application/xml'), all = (el, tag) => [...el.getElementsByTagNameNS('*', tag)];
+    const shared = all(doc(files.get('xl/sharedStrings.xml')), 'si').map(si => all(si, 't').filter(t => t.parentNode === si || t.parentNode.localName === 'r').map(t => t.textContent).join(''));
+    const rels = new Map(all(doc(files.get('xl/_rels/workbook.xml.rels')), 'Relationship').map(r => [r.getAttribute('Id'), r.getAttribute('Target')]));
+    const colOf = ref => { let c = 0; for (const ch of String(ref).replace(/\d+$/, '')) c = c * 26 + ch.toUpperCase().charCodeAt(0) - 64; return c - 1; };
+    const norm = v => String(v == null ? '' : v).replace(/\s+/g, '').toLowerCase();
+    const map = new Map(), dupMap = new Map(), used = [];
+    for (const sh of all(doc(files.get('xl/workbook.xml')), 'sheet')) {
+      const rid = sh.getAttribute('r:id') || [...sh.attributes].find(a => a.localName === 'id')?.value, tg = rels.get(rid);
+      if (!tg) continue;
+      const path = tg.startsWith('/') ? tg.slice(1) : 'xl/' + tg.replace(/^\.\//, ''), xml = files.get(path);
+      if (!xml) continue;
+      const rows = all(doc(xml), 'row').map(row => {
+        const cells = []; let k = 0;
+        for (const c of all(row, 'c')) {
+          const ref = c.getAttribute('r'); if (ref) k = colOf(ref);
+          const t = c.getAttribute('t'), v = all(c, 'v')[0];
+          cells[k++] = t === 's' ? shared[Number(v && v.textContent)] : t === 'inlineStr' ? all(c, 't').map(x => x.textContent).join('') : v ? v.textContent : '';
+        }
+        return cells;
+      });
+      const hi = rows.findIndex(r => r.some(v => /^page#?x$/.test(norm(v))));
+      if (hi < 0) continue;
+      const H = rows[hi].map(norm), cx = H.findIndex(v => /^page#?x$/.test(v)), cy = H.findIndex(v => /^page#?y$/.test(v));
+      const cu = H.findIndex(v => /uid|tagid/.test(v)), cd = H.findIndex(v => /dup/.test(v));
+      if (cy < 0 || cu < 0) continue;
+      let n = 0;
+      for (const r of rows.slice(hi + 1)) {
+        const uid = parseInt(r[cu], 10), x = norm(r[cx]), y = norm(r[cy]);
+        if (!Number.isFinite(uid) || !/^[0-9a-f]{1,16}$/.test(x) || !/^[0-9a-f]{1,16}$/.test(y)) continue;
+        const to = cd >= 0 && parseInt(r[cd], 10) === 1 ? dupMap : map;      // 0 = main tag (TagPos.rep), 1 = duplicate tag (TagPosDup.rep)
+        if (!to.has(uid)) { to.set(uid, { x: x.padStart(16, '0'), y: y.padStart(16, '0') }); n++; }
+      }
+      if (n) used.push(sh.getAttribute('name'));
+    }
+    if (!map.size && !dupMap.size) throw new Error('No Page#X / Page#Y rows found in this workbook.');
+    return { name: file.name, map, dupMap, count: map.size, dupCount: dupMap.size, sheets: used };
+  }
+
+  /* a normal tag's pages (type 9) carry its ABS and TINs: used to warn when the workbook and the layout disagree */
+  function tdDecode(x, y) {
+    try {
+      const P = BigInt('0x' + x) | ((BigInt('0x' + y) & ((1n << 34n) - 1n)) << 64n), f = (a, w) => Number((P >> BigInt(a)) & ((1n << BigInt(w)) - 1n));
+      return f(0, 4) === 9 ? { abs: String(f(16, 23)), tinN: String(f(39, 8)), tinR: String(f(47, 8)) } : null;
+    } catch (e) { return null; }
+  }
+
+  /* TD workbook status for the panel */
+  const tagDataInfo = () => ({ added: !!tdData, name: tdData ? tdData.name : '', count: tdData ? tdData.count : 0, dupCount: tdData ? tdData.dupCount : 0 });
+
+  /* a .zip of text files (stored, not compressed) for "Export all" */
+  const CRC_T = new Uint32Array(256).map((_, n) => { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; return c >>> 0; });
+  function zipFiles(files) {
+    const enc = new TextEncoder(), body = [], dir = [], d = new Date();
+    const time = (d.getHours() << 11) | (d.getMinutes() << 5) | (d.getSeconds() >> 1), date = ((d.getFullYear() - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate();
+    let off = 0;
+    for (const f of files) {
+      const name = enc.encode(f.name), data = enc.encode(f.text);
+      let c = 0xFFFFFFFF; for (const b of data) c = CRC_T[(c ^ b) & 255] ^ (c >>> 8); c = (c ^ 0xFFFFFFFF) >>> 0;
+      const h = new DataView(new ArrayBuffer(30)), e = new DataView(new ArrayBuffer(46));
+      h.setUint32(0, 0x04034b50, true); h.setUint16(4, 20, true); h.setUint16(6, 0x0800, true); h.setUint16(10, time, true); h.setUint16(12, date, true);
+      h.setUint32(14, c, true); h.setUint32(18, data.length, true); h.setUint32(22, data.length, true); h.setUint16(26, name.length, true);
+      e.setUint32(0, 0x02014b50, true); e.setUint16(4, 20, true); e.setUint16(6, 20, true); e.setUint16(8, 0x0800, true); e.setUint16(12, time, true); e.setUint16(14, date, true);
+      e.setUint32(16, c, true); e.setUint32(20, data.length, true); e.setUint32(24, data.length, true); e.setUint16(28, name.length, true); e.setUint32(42, off, true);
+      body.push(h, name, data); dir.push(e, name); off += 30 + name.length + data.length;
+    }
+    const size = dir.reduce((a, v) => a + v.byteLength, 0), end = new DataView(new ArrayBuffer(22));
+    end.setUint32(0, 0x06054b50, true); end.setUint16(8, files.length, true); end.setUint16(10, files.length, true); end.setUint32(12, size, true); end.setUint32(16, off, true);
+    return new Blob([...body, ...dir, end], { type: 'application/zip' });
+  }
+
+  function tagPos(scene, strokes, ids) {
+    const out = { lines: [], direction: '', note: '' };
+    if (!scene || !scene.tags || !Array.isArray(ids) || !ids.length) return out;
+    const P = tpPrepare(scene), s = P.s, segs = [];
+    for (const st of strokes || []) { const p = st.points || []; for (let i = 1; i < p.length; i++) segs.push([p[i - 1][0], p[i - 1][1], p[i][0], p[i][1]]); }
+    if (!segs.length) return out;
+    /* nearest point of the trace and its direction, turned to point the nominal way (P.nom: 1 = left to right, -1 = right to left) */
+    const onTrace = (x, y) => {
+      let best = null, bd = Infinity;
+      for (const [ax, ay, bx, by] of segs) {
+        const dx = bx - ax, dy = by - ay, L = dx * dx + dy * dy; if (!L) continue;
+        const k = Math.max(0, Math.min(1, ((x - ax) * dx + (y - ay) * dy) / L)), px = ax + k * dx, py = ay + k * dy, d = Math.hypot(x - px, y - py);
+        if (d < bd) { const n = Math.sqrt(L); let tx = dx / n, ty = dy / n; if (tx * P.nom < -1e-9 || (Math.abs(tx) <= 1e-9 && ty * P.nom < 0)) { tx = -tx; ty = -ty; } bd = d; best = { x: px, y: py, tx, ty }; }
+      }
+      return best;
+    };
+    const rows = [];
+    for (const id of ids) {
+      const tid = /^R-/i.test(id) ? String(id).toUpperCase() : 'R-' + id, recs = (scene.tagIndex && scene.tagIndex.get(tid)) || [];
+      let r = null, at = null, bd = Infinity;
+      for (const c of recs) { const a = onTrace(c.x, c.y), d = a ? Math.hypot(a.x - c.x, a.y - c.y) : Infinity; if (d < bd) { bd = d; r = c; at = a; } }
+      const row = { num: tid.slice(2), r, at, abs: r && P.absOf.get(r) || '?', sig: '0', side: 0 };
+      if (r && at) {
+        const g = P.sigOf(r);
+        if (g) {
+          row.sig = g.name;
+          const v = (r.post.x - at.x) * -at.ty + (r.post.y - at.y) * at.tx;      // + = left of the nominal way = nominal signal (above the track when nominal runs left to right)
+          row.side = v > 0 ? 1 : v < 0 ? -1 : 0;
+        }
+        /* TIN just ahead of the tag in each direction */
+        const tinAt = sgn => {
+          for (const k of [3, 2, 4.5, 1.2]) {
+            const b = P.bandAt(at.x + sgn * k * s * at.tx, at.y + sgn * k * s * at.ty, 1.5 * s);
+            if (b && b.tin) return b.tin;
+          }
+          const b = P.bandAt(at.x, at.y, 3 * s); return b && b.tin ? b.tin : '?';
+        };
+        row.tinN = tinAt(1); row.tinR = tinAt(-1);
+      } else { row.tinN = row.tinR = '?'; }
+      rows.push(row);
+    }
+    const up = rows.some(w => w.side > 0), down = rows.some(w => w.side < 0);
+    out.direction = up && !down ? 'nominal' : down && !up ? 'reverse' : 'bidirectional';
+    out.note = 'nominal = ' + (P.nom > 0 ? 'left to right' : 'right to left') + ' (' + P.legend + ')' + (!up && !down ? ' · no signal found along this trace: written for both directions' : '');
+    /* page x / page y: from the TD workbook when added, else x / y */
+    const off = [], diff = [];
+    for (const w of rows) {
+      const t = tdData && tdData.map.get(Number(w.num));
+      w.px = t ? t.x : 'x'; w.py = t ? t.y : 'y';
+      if (!t) { off.push(w.num); continue; }
+      const d = tdDecode(t.x, t.y);
+      if (d && ((w.abs !== '?' && d.abs !== w.abs) || (w.tinN !== '?' && d.tinN !== w.tinN) || (w.tinR !== '?' && d.tinR !== w.tinR))) diff.push(w.num);
+    }
+    const few = a => a.slice(0, 6).join(', ') + (a.length > 6 ? ' +' + (a.length - 6) : '');
+    if (!tdData) out.note += ' · page x / page y: TD workbook not added, x and y written';
+    else {
+      if (off.length) out.note += ' · not in the TD workbook (x and y written): ' + few(off);
+      if (diff.length) out.note += ' · check: TD workbook ABS / TIN differ from the layout for ' + few(diff);
+    }
+    const rev = rows.map(w => [w.num, w.abs, w.tinR, w.px, w.py, '2', w.sig, '0', '0'].join('|'));
+    const nomL = rows.map(w => [w.num, w.abs, w.tinN, w.px, w.py, '1', w.sig, '0', '0'].join('|'));
+    out.lines = up && !down ? nomL : down && !up ? rev : rev.concat([''], nomL);      // reverse lines, a blank line, then nominal lines
+
+    /* TagPosDup.rep: every tag has a duplicate 4 m away in the way the tag points (+4 when it points the nominal way,
+       -4 against it); a tag in a square box (A, T) has its duplicate at the same ABS. The duplicate keeps the tag's
+       nominal TIN unless its ABS goes past another tag of this trace: then it lies in the TIN beyond that tag */
+    for (const w of rows) {
+      w.dAbs = '?'; w.dTin = w.tinN;
+      const v = w.r && w.at && w.abs !== '?' ? P.pointOf(w.r) : null;
+      if (v === null) continue;
+      const k = v === 0 ? 0 : Math.sign(v.dx * w.at.tx + v.dy * w.at.ty);
+      if (v !== 0 && !k) continue;
+      const a = Number(w.abs), d = a + 4 * k;
+      w.dAbs = String(d);
+      let far = null;
+      for (const o of rows) {
+        if (o === w || o.abs === '?') continue;
+        const b = Number(o.abs);
+        if ((k > 0 && b > a && b < d) || (k < 0 && b < a && b > d)) if (!far || Math.abs(b - d) < Math.abs(Number(far.abs) - d)) far = o;
+      }
+      if (far) w.dTin = k > 0 ? far.tinN : far.tinR;
+    }
+    const dOff = [], dDiff = [], noDir = rows.filter(w => w.dAbs === '?').map(w => w.num);
+    for (const w of rows) {
+      const t = tdData && tdData.dupMap.get(Number(w.num));
+      w.dpx = t ? t.x : 'x'; w.dpy = t ? t.y : 'y';
+      if (!t) { dOff.push(w.num); continue; }
+      const dd = tdDecode(t.x, t.y);
+      if (dd && ((w.dAbs !== '?' && dd.abs !== w.dAbs) || (w.dTin !== '?' && dd.tinN !== w.dTin))) dDiff.push(w.num);
+    }
+    out.dupLines = rows.map(w => [w.num, w.dAbs, w.dTin, w.dpx, w.dpy].join('|'));
+    out.dupNote = 'duplicate = tag ABS ' + String.fromCharCode(177) + ' 4 m the way the tag points; same ABS for tags in a square box (A, T)';
+    if (noDir.length) out.dupNote += ' · tag direction not found (? written): ' + few(noDir);
+    if (!tdData) out.dupNote += ' · page x / page y: TD workbook not added, x and y written';
+    else {
+      if (dOff.length) out.dupNote += ' · no duplicate row in the TD workbook (x and y written): ' + few(dOff);
+      if (dDiff.length) out.dupNote += ' · check: TD workbook duplicate ABS / TIN differ from the layout for ' + few(dDiff);
+    }
+    /* ConflictTags.rep: the header only for now */
+    out.conflictLines = ['RID,TID,ABS,CURRPOS'];
+    out.rows = rows;
+    return out;
+  }
+
   window.RouteDeskDxf = {
     readFile,
-    parseFile(TR, text) { try { return buildScene(parse(TR, text), text); } catch (e) { if (e && /^No drawable/.test(e.message)) throw e; throw new Error('Could not read this DXF: ' + (e && e.message ? e.message : e)); } },
+    parseFile(TR, text) { tdData = null; try { return buildScene(parse(TR, text), text); } catch (e) { if (e && /^No drawable/.test(e.message)) throw e; throw new Error('Could not read this DXF: ' + (e && e.message ? e.message : e)); } },
     traceScene,
+    tagPos,      // TagPos.rep lines for a marked trace
+    tagData: tagDataInfo,   // is a TD workbook added (page x / page y)
+    zipFiles,    // [{ name, text }] -> .zip Blob (Export all)
+    loadTagData: async file => { tdData = await readTagData(file); bumpApp(); return tdData; },
+    clearTagData: () => { tdData = null; bumpApp(); },
     tolerance: () => currentTolerance,
     focusTag: id => !!(activeView && activeView.focusTag(id)),
     zoomBy: f => { if (activeView) activeView.zoomBy(f); },
