@@ -1,5 +1,5 @@
 {
   "name": "routedesk-desktop",
-  "productName": "RouteDesk",
+  "productName": "Pumped Desk",
   "main": "electron/main.cjs"
 }

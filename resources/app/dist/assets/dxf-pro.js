@@ -50,7 +50,7 @@
   async function readFile(file) {
     const u8 = new Uint8Array(await file.arrayBuffer());
     const head = String.fromCharCode(...u8.subarray(0, 22));
-    if (/^AC10\d\d/.test(head)) throw new Error('This is a DWG file. RouteDesk reads DXF: in AutoCAD, BricsCAD or LibreCAD choose Save As > DXF, then open that file.');
+    if (/^AC10\d\d/.test(head)) throw new Error('This is a DWG file. Pumped Desk reads DXF: in AutoCAD, BricsCAD or LibreCAD choose Save As > DXF, then open that file.');
     if (head.startsWith('AutoCAD Binary DXF')) return binaryToAscii(u8);
     return decodeText(u8);
   }
@@ -335,6 +335,14 @@
       try { localStorage.setItem('routedesk-tag-kinds', JSON.stringify(Filt.kinds)); } catch (e) { /* ignore */ }
       if (Filt.scene) Filt.applyKinds(Filt.scene, Filt.file);
       Filt.bump();
+    },
+    /* the tag a search text points at: that exact number first, then one starting with it, then any containing it */
+    find(list, q) {
+      const s = String(q || '').trim().toLowerCase(), n = s.replace(/^r-?/, '');
+      if (!s || !Array.isArray(list)) return { hit: null, count: 0 };
+      const all = list.filter(r => { const id = String(r.id).toLowerCase(); return id.includes(s) || (n && id.slice(2).includes(n)); });
+      const hit = all.find(r => String(r.id).toLowerCase() === 'r-' + n) || all.find(r => String(r.id).toLowerCase().slice(2).startsWith(n)) || all[0] || null;
+      return { hit, count: all.length };
     },
     label(r) { return !r || !r.type ? 'DXF text' : r.type === 'S' ? 'S signal' : r.type === 'SH' ? 'SH shunt' : r.type === 'S?' ? 'S? not sure' : r.type; },
     menu(ev, r) {
@@ -1553,7 +1561,7 @@
       h('div', { className: 'dxfpro-hud' },
         h('span', { ref: infoRef }, '100%'), h('span', { className: 'dxfpro-sep' }, '·'),
         h('span', { ref: coordRef }, 'X –  Y –'),
-        (notDrawn || scene.truncated) && h('span', { className: 'dxfpro-warn', title: 'These object types are not drawn by RouteDesk' }, scene.truncated ? 'Very large drawing: partly shown' : 'Not drawn: ' + notDrawn)));
+        (notDrawn || scene.truncated) && h('span', { className: 'dxfpro-warn', title: 'These object types are not drawn by Pumped Desk' }, scene.truncated ? 'Very large drawing: partly shown' : 'Not drawn: ' + notDrawn)));
   }
 
   /* ------------------------------------------------------------------ TagPos.rep
