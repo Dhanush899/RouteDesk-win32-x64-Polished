@@ -53,7 +53,7 @@ module.exports = function createUpdater({ app, appRoot }) {
   try { state = JSON.parse(fs.readFileSync(stateFile, 'utf8')) || {}; } catch (e) { state = {}; }
   const save = () => { fs.mkdirSync(root, { recursive: true }); fs.writeFileSync(stateFile, JSON.stringify(state, null, 1)); };
   const info = v => (v ? { commit: v.commit, date: v.date, message: v.message } : null);
-  let status = { state: cfg.enabled ? 'idle' : 'off', error: '', needZip: [], checkedAt: null };
+  let status = { state: cfg.enabled ? 'idle' : 'off', error: '', needZip: state.needZip || [], checkedAt: null };
   let busy = null, timer = null;
 
   // at start: forget downloads made for other zip files, and use a version downloaded last time but not yet applied
@@ -77,14 +77,26 @@ module.exports = function createUpdater({ app, appRoot }) {
     return fs.existsSync(p) ? p : null;
   }
 
-  async function get(url, json) {
+  // GitHub allows 60 unsigned requests an hour per internet address (shared by the PCs of an office). A question
+  // "has the branch moved since this ETag?" answered 304 does not count, so a check that finds nothing new costs
+  // nothing; the file list is only asked for when there is a new commit.
+  async function get(url, json, etag) {
     const headers = { 'User-Agent': 'PumpedDesk-updater', Accept: json ? 'application/vnd.github+json' : '*/*' };
+    if (etag) headers['If-None-Match'] = etag;
     try { const t = fs.readFileSync(path.join(app.getPath('userData'), 'update-token.txt'), 'utf8').trim(); if (t) headers.Authorization = 'Bearer ' + t; } catch (e) { /* public repository */ }
     const ctl = new AbortController(), stop = setTimeout(() => ctl.abort(), 30000);
     try {
       const r = await net.fetch(url, { headers, signal: ctl.signal, cache: 'no-store' });
+      if (r.status === 304) return { notModified: true };
+      if ((r.status === 403 || r.status === 429) && r.headers.get('x-ratelimit-remaining') === '0') {
+        const reset = Math.max(1, Math.round((Number(r.headers.get('x-ratelimit-reset')) * 1000 - Date.now()) / 60000));
+        throw new Error(`GitHub's hourly limit for update checks from this internet address is used up; trying again in about ${reset} min`);
+      }
       if (!r.ok) throw new Error(`GitHub answered ${r.status} for ${url.replace(/^https:\/\/[^/]+/, '')}`);
-      return json ? r.json() : Buffer.from(await r.arrayBuffer());
+      if (!json) return Buffer.from(await r.arrayBuffer());
+      const body = await r.json();
+      if (etag !== undefined) return { body, etag: r.headers.get('etag') };
+      return body;
     } finally { clearTimeout(stop); }
   }
 
@@ -92,10 +104,17 @@ module.exports = function createUpdater({ app, appRoot }) {
     status = { ...status, state: 'checking', error: '' };
     const api = `https://api.github.com/repos/${cfg.owner}/${cfg.repo}`, prefix = cfg.path.replace(/\/+$/, '') + '/';
     try {
-      const head = await get(`${api}/commits/${encodeURIComponent(cfg.branch)}`, true);
+      const asked = await get(`${api}/commits/${encodeURIComponent(cfg.branch)}`, true, state.checked && state.checked.etag || '');
+      if (asked.notModified || (asked.body && state.checked && asked.body.sha === state.checked.commit)) {      // nothing new
+        if (asked.etag) { state.checked.etag = asked.etag; save(); }
+        status = { state: state.pending ? 'ready' : 'up-to-date', error: '', needZip: status.needZip || [], checkedAt: new Date().toISOString(), answer: asked.notModified ? 'unchanged (free)' : 'same commit' };
+        return;
+      }
+      const head = asked.body;
       const sha = head.sha, date = head.commit.committer.date, message = String(head.commit.message).split('\n')[0];
+      const checked = { commit: sha, etag: asked.etag || '' };
       if (build && build.date && Date.parse(date) < Date.parse(build.date)) {
-        state.current = { dir: '', commit: build.commit, date: build.date, message: build.message, files: {} }; state.pending = null; save();
+        state.current = { dir: '', commit: build.commit, date: build.date, message: build.message, files: {} }; state.pending = null; state.checked = checked; save();
         status = { state: 'up-to-date', error: '', needZip: [], checkedAt: new Date().toISOString(), note: 'this zip is newer than GitHub' };
         return;
       }
@@ -103,7 +122,7 @@ module.exports = function createUpdater({ app, appRoot }) {
       if (tree.truncated) throw new Error('the repository file list was too long to read');
       const blobs = tree.tree.filter(e => e.type === 'blob' && e.path.startsWith(prefix));
       // start-up files cannot be updated here
-      const needZip = blobs.filter(e => !e.path.startsWith(prefix + 'dist/') && /^(electron\/|package\.json$)/.test(e.path.slice(prefix.length)))
+      const needZip = state.needZip = blobs.filter(e => !e.path.startsWith(prefix + 'dist/') && /^(electron\/|package\.json$)/.test(e.path.slice(prefix.length)))
         .filter(e => fileHash(path.join(appRoot, e.path.slice(prefix.length))) !== e.sha).map(e => e.path.slice(prefix.length));
       const files = {}, want = [];
       for (const e of blobs) {
@@ -115,11 +134,11 @@ module.exports = function createUpdater({ app, appRoot }) {
       const same = (a, b) => JSON.stringify(Object.entries(a || {}).sort()) === JSON.stringify(Object.entries(b || {}).sort());
       if (same(files, state.current && state.current.files)) {            // nothing new to show
         state.current = { ...(state.current || { dir: '' }), commit: sha, date, message, files };
-        state.pending = null; save();
+        state.pending = null; state.checked = checked; save();
         status = { state: 'up-to-date', error: '', needZip, checkedAt: new Date().toISOString() };
         return;
       }
-      if (state.pending && state.pending.commit === sha) { status = { state: 'ready', error: '', needZip, checkedAt: new Date().toISOString() }; return; }
+      if (state.pending && state.pending.commit === sha) { state.checked = checked; save(); status = { state: 'ready', error: '', needZip, checkedAt: new Date().toISOString() }; return; }
       const dir = 'v-' + sha.slice(0, 12), target = path.join(root, dir);
       fs.rmSync(target, { recursive: true, force: true });
       for (const f of want) {
@@ -131,7 +150,7 @@ module.exports = function createUpdater({ app, appRoot }) {
         fs.mkdirSync(path.dirname(out), { recursive: true });
         fs.writeFileSync(out, buf);
       }
-      state.pending = { commit: sha, date, message, dir, files }; save();
+      state.pending = { commit: sha, date, message, dir, files }; state.checked = checked; save();
       status = { state: 'ready', error: '', needZip, checkedAt: new Date().toISOString() };
     } catch (e) {
       status = { ...status, state: 'error', error: e && e.message ? e.message : String(e), checkedAt: new Date().toISOString() };
@@ -146,7 +165,7 @@ module.exports = function createUpdater({ app, appRoot }) {
 
   // switch to the downloaded version; the page reloads right after
   function apply() {
-    if (state.pending) { state.current = state.pending; state.pending = null; save(); }
+    if (state.pending) { state.current = state.pending; state.pending = null; save(); status = { ...status, state: 'up-to-date' }; }
   }
 
   function start() {
