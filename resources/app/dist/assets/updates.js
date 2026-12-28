@@ -17,6 +17,8 @@
     return c;
   }
   function render(s) {
+    // once the downloaded version is in use nothing is waiting any more, until the next check finds something
+    if (s.state === 'ready' && !s.pending) s = { ...s, state: 'up-to-date' };
     last = s;
     const c = chip();
     if (!c) return;
