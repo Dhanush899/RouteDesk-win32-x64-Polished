@@ -1638,6 +1638,7 @@
        A letter in a square box (adjustment A, turnout T) has no direction: its duplicate keeps the same ABS */
     const shp = new Map(), sc = 4 * s, sk = (x, y) => Math.floor(x / sc) + ',' + Math.floor(y / sc);
     for (const q of scene.polys || []) {
+      if (!q || !q.bb) continue;
       const w = q.bb[2] - q.bb[0], h = q.bb[3] - q.bb[1];
       if (q.dim || !q.p || w > 6 * s || h > 6 * s || w + h < 0.5 * s) continue;
       const u = [];
@@ -1829,6 +1830,7 @@
     /* TagPosDup.rep: every tag has a duplicate 4 m away in the way the tag points (+4 when it points the nominal way,
        -4 against it); a tag in a square box (A, T) has its duplicate at the same ABS. The duplicate keeps the tag's
        nominal TIN unless its ABS goes past another tag of this trace: then it lies in the TIN beyond that tag */
+    try {
     for (const w of rows) {
       w.dAbs = '?'; w.dTin = w.tinN;
       const v = w.r && w.at && w.abs !== '?' ? P.pointOf(w.r) : null;
@@ -1860,6 +1862,11 @@
     else {
       if (dOff.length) out.dupNote += ' · no duplicate row in the TD workbook (x and y written): ' + few(dOff);
       if (dDiff.length) out.dupNote += ' · check: TD workbook duplicate ABS / TIN differ from the layout for ' + few(dDiff);
+    }
+    } catch (e) {      // TagPos.rep still exports; the duplicates are written with ?
+      console.warn(e);
+      out.dupLines = rows.map(w => [w.num, '?', w.tinN, 'x', 'y'].join('|'));
+      out.dupNote = 'duplicate tags could not be worked out: ' + (e && e.message ? e.message : e);
     }
     /* ConflictTags.rep: the header only for now */
     out.conflictLines = ['RID,TID,ABS,CURRPOS'];
