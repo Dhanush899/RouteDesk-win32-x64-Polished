@@ -881,8 +881,12 @@
     const cA = cum(A), cB = cum(B), tA = cA[cA.length - 1], tB = cB[cB.length - 1];
     if (tA <= 0 || tB <= 0) return null;
     const at = (ch, c, tot, t) => { const d = t * tot; let k = 1; while (k < c.length - 1 && c[k] < d) k++; const sp = c[k] - c[k - 1] || 1, u = Math.max(0, Math.min(1, (d - c[k - 1]) / sp)); return [ch[k - 1][0] + (ch[k][0] - ch[k - 1][0]) * u, ch[k - 1][1] + (ch[k][1] - ch[k - 1][1]) * u]; };
-    const N = Math.max(2, A.length, B.length), out = [];
-    for (let k = 0; k < N; k++) { const t = k / (N - 1), a = at(A, cA, tA, t), b = at(B, cB, tB, t); out.push([(a[0] + b[0]) / 2, (a[1] + b[1]) / 2]); }
+    // sample both sides at every corner of either side (as a share of that side's length), so bends stay on the centreline
+    const fr = cA.map(c => c / tA).concat(cB.map(c => c / tB)).sort((x, y) => x - y);
+    const minStep = 0.3 * w / Math.max(tA, tB), T = [0];
+    for (const t of fr) if (t - T[T.length - 1] > minStep && t < 1 - minStep) T.push(t);
+    T.push(1);
+    const out = T.map(t => { const a = at(A, cA, tA, t), b = at(B, cB, tB, t); return [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2]; });
     return { pts: out, w };
   }
 
@@ -997,25 +1001,65 @@
     // of that band's centreline, so add a short link onto it
     const segs = []; bands.forEach((b, bi) => { for (let k = 1; k < b.pts.length; k++) segs.push([b.pts[k - 1], b.pts[k], bi]); });
     if (segs.length > 150000) return out;
+    const loose = [];
     for (let bi = 0; bi < bands.length; bi++) {
       const b = bands[bi], side = b.w * 1.3, gap = b.w * 3.4, P = b.pts, m = P.length;
-      const ends = [[P[0], P[1]], [P[m - 1], P[m - 2]]];
+      // the direction at an end is taken from about two track widths back, so a slanted cut at the band end does not mislead it
+      const back = (k0, step) => { for (let k = k0 + step; k >= 0 && k < m; k += step) if (Math.hypot(P[k][0] - P[k0][0], P[k][1] - P[k0][1]) >= 2 * b.w) return P[k]; return P[k0 + step]; };
+      const ends = [[P[0], back(0, 1)], [P[m - 1], back(m - 1, -1)]];
       for (const [e, inner] of ends) {
         let dx0 = e[0] - inner[0], dy0 = e[1] - inner[1]; const dl = Math.hypot(dx0, dy0) || 1; dx0 /= dl; dy0 /= dl;
         let bd = Infinity, bq = null, touch = false;
+        // another band that only meets this end with its own end (a branch drawn in two pieces) does not join it to a third band
+        const meets = new Set();
         for (const s of segs) {
-          if (s[2] === bi) continue;
+          if (s[2] === bi || meets.has(s[2]) || (meets.size && bands[s[2]].rail)) continue;
           const dx = s[1][0] - s[0][0], dy = s[1][1] - s[0][1], l2 = dx * dx + dy * dy || 1e-12;
           let u = ((e[0] - s[0][0]) * dx + (e[1] - s[0][1]) * dy) / l2; u = Math.max(0, Math.min(1, u));
           const q = [s[0][0] + dx * u, s[0][1] + dy * u], d = Math.hypot(e[0] - q[0], e[1] - q[1]);
-          if (d < b.w * .25) { touch = true; break; }
+          if (d < b.w * .25) {
+            const o = bands[s[2]].pts;
+            if (Math.hypot(o[0][0] - e[0], o[0][1] - e[1]) < b.w * .25 || Math.hypot(o[o.length - 1][0] - e[0], o[o.length - 1][1] - e[1]) < b.w * .25) { meets.add(s[2]); continue; }
+            touch = true; break;
+          }
           if (d > gap || d >= bd) continue;
           // a link onto the side of another band (turnout) may come from any direction; a link across a gap must continue the track
           const ahead = ((q[0] - e[0]) * dx0 + (q[1] - e[1]) * dy0) / d;
-          if (d <= side || ahead >= Math.cos(80 * Math.PI / 180)) { bd = d; bq = q; }
+          // a branch that runs in almost parallel to the other band (a turnout) may stop a little further off its side
+          const par = Math.abs(dx * dx0 + dy * dy0) / Math.sqrt(l2) >= Math.cos(30 * Math.PI / 180) && d <= b.w * 2 && ahead >= -0.6;
+          if (d <= side || par || ahead >= Math.cos(80 * Math.PI / 180)) { bd = d; bq = q; }
         }
+        if (bq && meets.size) for (const k of meets) { const o = bands[k].pts; for (let j = 1; j < o.length; j++) { const a = o[j - 1], c = o[j], vx = c[0] - a[0], vy = c[1] - a[1], l2 = vx * vx + vy * vy || 1e-12, u = Math.max(0, Math.min(1, ((bq[0] - a[0]) * vx + (bq[1] - a[1]) * vy) / l2)); if (Math.hypot(bq[0] - a[0] - vx * u, bq[1] - a[1] - vy * u) < b.w * .25) { bq = null; break; } } if (!bq) break; }
         if (!touch && bq) out.push({ pts: [e, bq], li: b.li });
+        else if (!touch && !meets.size) loose.push({ bi, e, dir: [dx0, dy0], w: b.w });
       }
+    }
+    // a joint drawn as two pieces shifted sideways leaves two loose ends side by side, the second piece carrying on the way
+    // the first one was heading: join them with a slanted link (not a sharp sideways step)
+    const used = new Set(), linked = out.slice(bands.length).map(l => l.pts[1]);
+    const isLoose = L => !linked.some(q => Math.hypot(q[0] - L.e[0], q[1] - L.e[1]) < L.w * .5);
+    for (const a of loose) {
+      if (used.has(a) || !isLoose(a)) continue;
+      let best = null, bs = Infinity;
+      for (const c of loose) {
+        if (c === a || c.bi === a.bi || used.has(c) || !isLoose(c)) continue;
+        if (-(c.dir[0] * a.dir[0] + c.dir[1] * a.dir[1]) < Math.cos(20 * Math.PI / 180)) continue;
+        const W = Math.max(a.w, c.w), rx = c.e[0] - a.e[0], ry = c.e[1] - a.e[1];
+        const along = rx * a.dir[0] + ry * a.dir[1], lat = Math.abs(rx * a.dir[1] - ry * a.dir[0]);
+        if (along < -W || along > 2 * W || lat < 0.5 * W || lat > 2.5 * W) continue;
+        if (Math.hypot(along, lat) < bs) { bs = Math.hypot(along, lat); best = { c, along, lat }; }
+      }
+      if (!best) continue;
+      // land on the second piece far enough along it that the link leaves the first piece at no more than 35 degrees
+      const P = bands[best.c.bi].pts, fromStart = Math.hypot(P[0][0] - best.c.e[0], P[0][1] - best.c.e[1]) < 1e-6;
+      let need = Math.max(0.5 * best.c.w, best.lat / Math.tan(35 * Math.PI / 180) - best.along), g = null;
+      for (let k = 1; k < P.length && !g; k++) {
+        const a0 = fromStart ? P[k - 1] : P[P.length - k], a1 = fromStart ? P[k] : P[P.length - k - 1], L = Math.hypot(a1[0] - a0[0], a1[1] - a0[1]);
+        if (L >= need) g = [a0[0] + (a1[0] - a0[0]) * need / L, a0[1] + (a1[1] - a0[1]) * need / L]; else need -= L;
+      }
+      if (!g) continue;
+      out.push({ pts: [a.e, g], li: bands[a.bi].li });
+      used.add(a); used.add(best.c);
     }
     return out;
   }

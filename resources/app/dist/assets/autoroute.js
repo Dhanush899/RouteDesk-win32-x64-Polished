@@ -355,18 +355,32 @@
       const angle=Math.acos(co)*180/Math.PI;
       return Math.max(0,angle-18)*0.10;
     };
+    // DXF track: judge each bend over at least 3 units of track on both sides of it, so a U-turn made through a
+    // short piece (a turnout link, or a stop placed next to a node) is refused like any other sharp turn
+    const behind = (s, p) => { for (let x = s; x; x = x.back) if (dist(nodes[x.at], p) >= 3) return { q: nodes[x.at], s: x, i: x.at }; return came && dist(came, p) >= 3 ? { q: came, s: null, i: 'c' } : null; };
+    // and the heading may not swing round by more than 135° over two such stretches, so a small loop at a joint
+    // (several moderate turns in a row) cannot turn the route back either
+    const okBend = (s, n) => {
+      const X = behind(s, nodes[n]); if (!X) return true;
+      const Y = X.s ? behind(X.s.back, X.q) : null; if (!Y) return true;
+      if (!okTurn(Y.q, X.q, nodes[n])) return false;
+      const Z = Y.s ? behind(Y.s.back, Y.q) : null; if (!Z) return true;
+      const a = [Y.q[0]-Z.q[0], Y.q[1]-Z.q[1]], b = [nodes[n][0]-X.q[0], nodes[n][1]-X.q[1]];
+      return (a[0]*b[0] + a[1]*b[1]) / (Math.hypot(...a) * Math.hypot(...b)) >= Math.cos(135*Math.PI/180);
+    };
+    const history = s => { const a = s.back ? behind(s.back, nodes[s.at]) : null, b = a && a.s ? behind(a.s.back, a.q) : null, c = b && b.s ? behind(b.s.back, b.q) : null; return ':' + (a ? a.i : '') + ':' + (b ? b.i : '') + ':' + (c ? c.i : ''); };
     const open = [{ c: 0, at: A, prev: -1, back: null }], seen = new Set();
     while (open.length) {
       let m = 0;
       for (let i = 1; i < open.length; i++) if (open[i].c < open[m].c) m = i;
       const s = open.splice(m, 1)[0];
       if (s.at === B) { const out = []; for (let x = s; x; x = x.back) out.unshift(nodes[x.at]); return out; }
-      const key = s.prev + ':' + s.at;
+      const key = s.prev + ':' + s.at + (g.dxf ? history(s) : '');
       if (seen.has(key)) continue;
       seen.add(key);
       const last = s.prev >= 0 ? nodes[s.prev] : came;
       for (const n of adj[s.at]) {
-        if (n === s.prev || (last && !okTurn(last, nodes[s.at], nodes[n]))) continue;
+        if (n === s.prev || (g.dxf ? !okBend(s, n) : (last && !okTurn(last, nodes[s.at], nodes[n])))) continue;
         const here=nodes[s.at], next=nodes[n];
         open.push({ c: s.c + dist(here, next) + bendCost(last,here,next), at: n, prev: s.at, back: s });
       }
@@ -406,6 +420,7 @@
     if (!g[key] && g.dxfPaths) {
       const full = buildDxfGraph(g.dxfPaths, !!g.centreline);
       full.turnLimit = CURVE_TURN;
+      full.dxf = !!g.dxf;
       g[key] = full;
     }
     if (!g[key]) {
@@ -551,13 +566,13 @@
         for (let j = 0; j < cg.nodes.length; j++) { if (comp[j] === comp[i]) continue; const d = dist(cg.nodes[i], cg.nodes[j]); if (d < bd) { bd = d; best = j; } }
         if (best >= 0) links.push([cg.nodes[i], cg.nodes[best]]);
       }
-      Object.assign(cg, { turnLimit: CURVE_TURN, scale, base: null, baseSegments: [], allStrokes: [], dxfPaths: cl.concat(links), centreline: true });
+      Object.assign(cg, { turnLimit: CURVE_TURN, scale, base: null, baseSegments: [], allStrokes: [], dxfPaths: cl.concat(links), centreline: true, dxf: true });
       dxfGraphCache.set(scene, cg); return cg;
     }
     const minTrack = 30;
     const longPaths = paths.filter(pts => pathLength(pts) >= minTrack);
     const graph = buildDxfGraph(longPaths.length ? longPaths : paths);
-    Object.assign(graph, { turnLimit: CURVE_TURN, scale, base: null, baseSegments: [], allStrokes: [], dxfPaths: paths });
+    Object.assign(graph, { turnLimit: CURVE_TURN, scale, base: null, baseSegments: [], allStrokes: [], dxfPaths: paths, dxf: true });
     graph.fullStrokeGraph = graph;
     dxfGraphCache.set(scene,graph);return graph;
   }
