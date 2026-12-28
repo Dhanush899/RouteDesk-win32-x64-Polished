@@ -22,3 +22,10 @@ button.pd-search-hint:hover{border-color:#f3c9c2;background:#fff4f0}
 .pd-search-hint.none{cursor:default}
 .theme-dark .pd-search-hint b{color:#e5ebf0}
 .theme-dark button.pd-search-hint:hover{border-color:#9e5147;background:#352c2d}
+/* a small row on top of the trace list: how many are selected, and Select all */
+.trace-list-tools{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:0 0 6px;font-size:10px;color:#778392}
+.trace-select-all{flex:none;padding:4px 10px;border:1px solid #c5d0da;border-radius:7px;background:#fff;color:#315c78;font:600 11px/1.2 inherit;cursor:pointer}
+.trace-select-all:hover{border-color:#eb6a59;color:#de4c3e;background:#fff4f0}
+.theme-dark .trace-list-tools{color:#9aa8b5}
+.theme-dark .trace-select-all{background:#1b2733;border-color:#344351;color:#dce4eb}
+.theme-dark .trace-select-all:hover{border-color:#9e5147;background:#352c2d;color:#f4a094}

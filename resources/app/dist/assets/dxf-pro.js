@@ -1576,7 +1576,7 @@
        side = reverse, both = bidirectional. Output: all reverse lines, a blank line, then all nominal lines
      - signal id: the S / A signal on the post a signal tag leads to; shunt tags and all other tags get 0 */
   const TP_TIN_RE = /^\(?\s*N\s*-\s*(\d+)[A-Za-z]?\s*\)?$/i;
-  const TP_ABS_RE = /^(\d{3,4})\.(\d{1,3})$/, TP_ABS1_RE = /ABS\s*1\s*[-:=\s]*(\d{3,4})\.(\d{1,3})/i;      // 'Abs1:-1026.561' (a tag with two chainages: Abs1 is used)
+  const TP_ABS_RE = /^(\d{3,4})\.(\d{1,3})$/, TP_ABS1_RE = /\bABS\s*1\s*[-:=\s]*(\d{1,4})\s*\.\s*(\d{1,3})(?!\d)/i;
   const TP_SIG_RE = /^(SH|S|A)\s?(\d{1,4})([A-SU-Z]?)$/i;
 
   function tpPrepare(scene) {
@@ -1636,16 +1636,32 @@
     }
     const idx = new Map(bands.map((b, i) => [b, i]));
     for (let k = 0; k < queue.length; k++) for (const j of adj[idx.get(queue[k])]) if (!bands[j].tin) { bands[j].tin = queue[k].tin; queue.push(bands[j]); }
-    /* ABS: chainage text beside each tag, nearest pairs first, one text per tag */
-    const absOf = new Map(), pairs = [];
+    /* ABS1 takes priority over ordinary chainage text for a tag with two chainages. */
+    const absOf = new Map(), abs1Of = new Map(), pairs = [], abs1Pairs = [];
+    const metres = m => String(Number(m[1]) * 1000 + Number(m[2].padEnd(3, '0')));
+    for (const t of texts) {
+      if (t.tags?.length !== 1) continue;
+      const m = t.lines.map(line => line.match(TP_ABS1_RE)).find(Boolean);
+      if (m) abs1Of.set(t.tags[0].rec, metres(m));
+    }
     one.forEach((q, qi) => {
-      const m = q.v.match(TP_ABS_RE) || q.v.match(TP_ABS1_RE); if (!m) return;
-      const v = String(Number(m[1]) * 1000 + Number(m[2].padEnd(3, '0')));
-      tags.forEach(r => { const d = Math.hypot(q.x - r.x, q.y - r.y); if (d <= 7 * s) pairs.push([d, r, qi, v]); });
+      const abs1 = q.v.match(TP_ABS1_RE), m = abs1 || q.v.match(TP_ABS_RE);
+      if (!m) return;
+      const candidates = abs1 ? abs1Pairs : pairs, v = metres(m);
+      tags.forEach(r => { const d = Math.hypot(q.x - r.x, q.y - r.y); if (d <= 7 * s) candidates.push([d, r, qi, v]); });
     });
-    pairs.sort((a, b) => a[0] - b[0]);
-    const usedQ = new Set();
-    for (const [, r, qi, v] of pairs) { if (absOf.has(r) || usedQ.has(qi)) continue; absOf.set(r, v); usedQ.add(qi); }
+    const assignNearest = (candidates, output) => {
+      candidates.sort((a, b) => a[0] - b[0]);
+      const usedQ = new Set();
+      for (const [, r, qi, v] of candidates) {
+        if (output.has(r) || usedQ.has(qi)) continue;
+        output.set(r, v);
+        usedQ.add(qi);
+      }
+    };
+    assignNearest(abs1Pairs, abs1Of);
+    for (const [r, abs] of abs1Of) absOf.set(r, abs);
+    assignNearest(pairs, absOf);
     /* signal names */
     const sigs = [];
     for (const q of one) { const m = q.v.match(TP_SIG_RE); if (m) sigs.push({ x: q.x, y: q.y, name: (m[1] + m[2] + m[3]).toUpperCase(), sh: /^SH$/i.test(m[1]) }); }
@@ -1713,17 +1729,17 @@
       const a = tri[(bi + 1) % 3], b = tri[(bi + 2) % 3];
       return { dx: tri[bi][0] - (a[0] + b[0]) / 2, dy: tri[bi][1] - (a[1] + b[1]) / 2 };
     };
-    return (scene._tagPos = { s, bands, bandAt, absOf, sigOf, nom, legend, pointOf });
+    return (scene._tagPos = { s, bands, bandAt, absOf, abs1Of, sigOf, nom, legend, pointOf });
   }
 
   /* ------------------------------------------------------------------ TD workbook (optional) for page x / page y
      Page#X / Page#Y are the tag's two 64-bit RFID memory pages: type, version, UID, ABS, TIN, station ID, section,
      placement, duplicate and com-required fields for both directions, closed by a CRC-30. They are never worked out
-     from the layout: they are taken as they are from the TD workbook (.xlsx) when one is added (every sheet with
-     Page#X / Page#Y columns; the main tag row, not the duplicate). Without a workbook, or for a tag the workbook does
-     not list, the defaults x and y are written. */
-  let tdData = null;      // { name, map: Map(uid -> { x, y }), count }
+     from the layout. TagPos.rep takes them from the main tag rows of every sheet that has UID, Page#X and Page#Y columns.
+     Without a unique match, the defaults x and y are written. */
+  let tdData = null, tdFile = null, tdRequest = 0;
   const bumpApp = () => { try { if (window.RouteDeskNames && window.RouteDeskNames.bump) window.RouteDeskNames.bump(); } catch (e) { /* ignore */ } };
+  const tagUid = value => /^(?:R-)?(\d+)$/i.exec(String(value ?? '').trim())?.[1].replace(/^0+(?=\d)/, '');
 
   async function unzipText(u8, want) {
     const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength), out = new Map(), dec = new TextDecoder();
@@ -1751,8 +1767,10 @@
     const rels = new Map(all(doc(files.get('xl/_rels/workbook.xml.rels')), 'Relationship').map(r => [r.getAttribute('Id'), r.getAttribute('Target')]));
     const colOf = ref => { let c = 0; for (const ch of String(ref).replace(/\d+$/, '')) c = c * 26 + ch.toUpperCase().charCodeAt(0) - 64; return c - 1; };
     const norm = v => String(v == null ? '' : v).replace(/\s+/g, '').toLowerCase();
-    const map = new Map(), dupMap = new Map(), used = [];
-    for (const sh of all(doc(files.get('xl/workbook.xml')), 'sheet')) {
+    const map = new Map(), dupMap = new Map(), ambiguous = new Set(), used = [];
+    const sheets = all(doc(files.get('xl/workbook.xml')), 'sheet');
+    for (const sh of sheets) {
+      const sheetName = sh.getAttribute('name');
       const rid = sh.getAttribute('r:id') || [...sh.attributes].find(a => a.localName === 'id')?.value, tg = rels.get(rid);
       if (!tg) continue;
       const path = tg.startsWith('/') ? tg.slice(1) : 'xl/' + tg.replace(/^\.\//, ''), xml = files.get(path);
@@ -1766,22 +1784,41 @@
         }
         return cells;
       });
-      const hi = rows.findIndex(r => r.some(v => /^page#?x$/.test(norm(v))));
+      const isUid = v => /^(?:tcasuid|tagid|uid)$/.test(v);
+      const hi = rows.findIndex(r => {
+        const headers = r.map(norm);
+        return headers.some(isUid) && headers.some(v => /^page#?x$/.test(v)) && headers.some(v => /^page#?y$/.test(v));
+      });
       if (hi < 0) continue;
       const H = rows[hi].map(norm), cx = H.findIndex(v => /^page#?x$/.test(v)), cy = H.findIndex(v => /^page#?y$/.test(v));
-      const cu = H.findIndex(v => /uid|tagid/.test(v)), cd = H.findIndex(v => /dup/.test(v));
-      if (cy < 0 || cu < 0) continue;
+      const cu = H.findIndex(isUid);
+      let cd = H.findIndex(v => /dup/.test(v));
+      // Gate-tag worksheets use Tag type for the main (0) and duplicate (1) rows.
+      if (cd < 0 && norm(sheetName) === 'lg_taginfo') cd = H.indexOf('tagtype');
       let n = 0;
       for (const r of rows.slice(hi + 1)) {
-        const uid = parseInt(r[cu], 10), x = norm(r[cx]), y = norm(r[cy]);
-        if (!Number.isFinite(uid) || !/^[0-9a-f]{1,16}$/.test(x) || !/^[0-9a-f]{1,16}$/.test(y)) continue;
-        const to = cd >= 0 && parseInt(r[cd], 10) === 1 ? dupMap : map;      // 0 = main tag (TagPos.rep), 1 = duplicate tag (TagPosDup.rep)
-        if (!to.has(uid)) { to.set(uid, { x: x.padStart(16, '0'), y: y.padStart(16, '0') }); n++; }
+        const uid = tagUid(r[cu]), rx = String(r[cx] ?? '').trim(), ry = String(r[cy] ?? '').trim();
+        if (uid === undefined || !/^[0-9a-f]{1,16}$/i.test(rx) || !/^[0-9a-f]{1,16}$/i.test(ry)) continue;
+        const x = rx.toLowerCase().padStart(16, '0'), y = ry.toLowerCase().padStart(16, '0');      // as 16 hex digits, like the duplicate rows
+        const duplicate = cd >= 0 ? String(r[cd] ?? '').trim() : '';
+        if (duplicate === '1') {
+          if (!dupMap.has(uid)) { dupMap.set(uid, { x, y }); n++; }
+          continue;
+        }
+        if ((duplicate !== '' && duplicate !== '0') || ambiguous.has(uid)) continue;
+        const previous = map.get(uid);
+        if (previous && (previous.x !== x || previous.y !== y)) {
+          map.delete(uid);
+          ambiguous.add(uid);
+        } else if (!previous) {
+          map.set(uid, { x, y });
+          n++;
+        }
       }
-      if (n) used.push(sh.getAttribute('name'));
+      if (n) used.push(sheetName);
     }
-    if (!map.size && !dupMap.size) throw new Error('No Page#X / Page#Y rows found in this workbook.');
-    return { name: file.name, map, dupMap, count: map.size, dupCount: dupMap.size, sheets: used };
+    if (!map.size && !dupMap.size && !ambiguous.size) throw new Error('No sheet with UID, Page#X and Page#Y columns found in this workbook.');
+    return { name: file.name, map, dupMap, ambiguous, count: map.size, dupCount: dupMap.size, sheets: used };
   }
 
   /* a normal tag's pages (type 9) carry its ABS and TINs: used to warn when the workbook and the layout disagree */
@@ -1861,11 +1898,11 @@
     out.direction = up && !down ? 'nominal' : down && !up ? 'reverse' : 'bidirectional';
     out.note = 'nominal = ' + (P.nom > 0 ? 'left to right' : 'right to left') + ' (' + P.legend + ')' + (!up && !down ? ' · no signal found along this trace: written for both directions' : '');
     /* page x / page y: from the TD workbook when added, else x / y */
-    const off = [], diff = [];
+    const off = [], ambiguous = [], diff = [];
     for (const w of rows) {
-      const t = tdData && tdData.map.get(Number(w.num));
+      const uid = tagUid(w.num), t = tdData && tdData.map.get(uid);
       w.px = t ? t.x : 'x'; w.py = t ? t.y : 'y';
-      if (!t) { off.push(w.num); continue; }
+      if (!t) { (tdData?.ambiguous.has(uid) ? ambiguous : off).push(w.num); continue; }
       const d = tdDecode(t.x, t.y);
       if (d && ((w.abs !== '?' && d.abs !== w.abs) || (w.tinN !== '?' && d.tinN !== w.tinN) || (w.tinR !== '?' && d.tinR !== w.tinR))) diff.push(w.num);
     }
@@ -1873,6 +1910,7 @@
     if (!tdData) out.note += ' · page x / page y: TD workbook not added, x and y written';
     else {
       if (off.length) out.note += ' · not in the TD workbook (x and y written): ' + few(off);
+      if (ambiguous.length) out.note += ' · conflicting TD workbook pages (x and y written): ' + few(ambiguous);
       if (diff.length) out.note += ' · check: TD workbook ABS / TIN differ from the layout for ' + few(diff);
     }
     const rev = rows.map(w => [w.num, w.abs, w.tinR, w.px, w.py, '2', w.sig, '0', '0'].join('|'));
@@ -1885,6 +1923,8 @@
     try {
     for (const w of rows) {
       w.dAbs = '?'; w.dTin = w.tinN;
+      const abs1 = P.abs1Of.get(w.r);
+      if (abs1 !== undefined) { w.dAbs = abs1; continue; }
       const v = w.r && w.at && w.abs !== '?' ? P.pointOf(w.r) : null;
       if (v === null) continue;
       const k = v === 0 ? 0 : Math.sign(v.dx * w.at.tx + v.dy * w.at.ty);
@@ -1901,14 +1941,14 @@
     }
     const dOff = [], dDiff = [], noDir = rows.filter(w => w.dAbs === '?').map(w => w.num);
     for (const w of rows) {
-      const t = tdData && tdData.dupMap.get(Number(w.num));
+      const t = tdData && tdData.dupMap.get(tagUid(w.num));
       w.dpx = t ? t.x : 'x'; w.dpy = t ? t.y : 'y';
       if (!t) { dOff.push(w.num); continue; }
       const dd = tdDecode(t.x, t.y);
       if (dd && ((w.dAbs !== '?' && dd.abs !== w.dAbs) || (w.dTin !== '?' && dd.tinN !== w.dTin))) dDiff.push(w.num);
     }
     out.dupLines = rows.map(w => [w.num, w.dAbs, w.dTin, w.dpx, w.dpy].join('|'));
-    out.dupNote = 'duplicate = tag ABS ' + String.fromCharCode(177) + ' 4 m the way the tag points; same ABS for tags in a square box (A, T)';
+    out.dupNote = 'duplicate uses ABS1 when shown, the same ABS for tags in a square box, or tag ABS ' + String.fromCharCode(177) + ' 4 m the way the tag points';
     if (noDir.length) out.dupNote += ' · tag direction not found (? written): ' + few(noDir);
     if (!tdData) out.dupNote += ' · page x / page y: TD workbook not added, x and y written';
     else {
@@ -1926,15 +1966,162 @@
     return out;
   }
 
+  function openReportPreview(event) {
+    if (event.type === 'keydown') {
+      if (event.key !== 'Enter') return;
+      event.preventDefault();
+    }
+    const source = event.currentTarget;
+    const [heading, report, note] = source.children;
+    const dialog = document.createElement('dialog');
+    dialog.className = 'dxfpro-report-dialog';
+    if (source.closest('.theme-dark')) dialog.classList.add('dxfpro-report-dark');
+    dialog.setAttribute('aria-label', heading.textContent);
+
+    const header = document.createElement('header');
+    const title = document.createElement('h2');
+    title.textContent = heading.textContent;
+    const close = document.createElement('button');
+    close.type = 'button';
+    close.textContent = 'Close';
+    close.autofocus = true;
+    close.addEventListener('click', () => dialog.close());
+    header.append(title, close);
+
+    const content = document.createElement('pre');
+    content.textContent = report.textContent;
+    content.tabIndex = 0;
+    const footer = document.createElement('p');
+    footer.textContent = note ? note.textContent : '';
+    dialog.append(header, content, footer);
+    dialog.addEventListener('close', () => dialog.remove(), { once: true });
+    document.body.append(dialog);
+    dialog.showModal();
+  }
+
+  /* Auto-save: the open layout and its traces are kept in this computer's app storage (IndexedDB, in the app's
+     settings folder), so work left half-way is back when the app starts again. Opening a layout (even the same
+     file again) starts a new session and replaces the saved one; Clear layout removes it. */
+  const AS_DB = 'pumpeddesk-autosave', AS_STORE = 'session';
+  let asOn = false, asTimer = 0, asPending = null;
+  const asOpen = () => new Promise((resolve, reject) => {
+    const q = indexedDB.open(AS_DB, 1);
+    q.onupgradeneeded = () => q.result.createObjectStore(AS_STORE);
+    q.onsuccess = () => resolve(q.result); q.onerror = () => reject(q.error);
+  });
+  const asTx = async (mode, fn) => {
+    const db = await asOpen();
+    try {
+      return await new Promise((resolve, reject) => {
+        const tx = db.transaction(AS_STORE, mode), req = fn(tx.objectStore(AS_STORE));
+        tx.oncomplete = () => resolve(req && 'result' in req ? req.result : undefined);
+        tx.onerror = tx.onabort = () => reject(tx.error);
+      });
+    } finally { db.close(); }
+  };
+  const asFlush = () => {
+    const state = asPending; asPending = null; clearTimeout(asTimer);
+    if (!state || !asOn) return;
+    const tdWorkbook = tdFile ? { name: tdFile.name, blob: tdFile } : null;
+    asTx('readwrite', st => st.put({ ...state, tdWorkbook, savedAt: Date.now() }, 'state')).catch(e => console.warn('auto-save', e));
+  };
+  window.addEventListener('pagehide', asFlush);
+  window.addEventListener('beforeunload', asFlush);
+  const autosave = {
+    /* a layout was opened: store it and forget the traces of the previous session */
+    begin(layout) {
+      asOn = true; asPending = null; clearTimeout(asTimer);
+      return asTx('readwrite', st => { st.put({ ...layout, savedAt: Date.now() }, 'layout'); return st.delete('state'); }).catch(e => console.warn('auto-save', e));
+    },
+    /* traces, names, order, selection or tag edits changed: written shortly after the last change */
+    update(state) { if (!asOn) return; asPending = state; clearTimeout(asTimer); asTimer = setTimeout(asFlush, 400); },
+    /* the session saved last time, ready for the app to reopen, or null */
+    async load() {
+      try {
+        const layout = await asTx('readonly', st => st.get('layout'));
+        if (!layout || !layout.name || !(layout.dxfText || layout.pdfData)) return null;
+        const state = (await asTx('readonly', st => st.get('state'))) || {};
+        const obj = v => (v && typeof v === 'object' && !Array.isArray(v) ? v : {}), ids = v => (Array.isArray(v) ? v.filter(id => /^T\d+$/.test(id)) : []);
+        let workbook = null, data = null;
+        if (state.tdWorkbook && state.tdWorkbook.blob) {
+          try { workbook = new File([state.tdWorkbook.blob], state.tdWorkbook.name || 'TD workbook.xlsx'); data = await readTagData(workbook); } catch (e) { workbook = data = null; }
+        }
+        asOn = true;
+        return {
+          name: layout.name, kind: layout.kind === 'pdf' ? 'pdf' : 'dxf', dxfText: layout.dxfText || '', pdfData: layout.kind === 'pdf' ? layout.pdfData : null,
+          traces: obj(state.traces), order: ids(state.order), active: /^T\d+$/.test(state.active) ? state.active : 'T1', selection: ids(state.selection),
+          mode: state.mode === 'manual' ? 'manual' : 'auto', labels: obj(state.labels), edits: obj(state.edits), workbook, data,
+        };
+      } catch (e) { console.warn('auto-save', e); return null; }
+    },
+    clear() { asOn = false; asPending = null; clearTimeout(asTimer); return asTx('readwrite', st => st.clear()).catch(e => console.warn('auto-save', e)); },
+  };
+
+  async function saveProject(workspace) {
+    const workbook = tdFile;
+    let tdWorkbook = null;
+    if (workbook) {
+      const bytes = new Uint8Array(await workbook.arrayBuffer());
+      let binary = '';
+      for (let offset = 0; offset < bytes.length; offset += 16384) {
+        binary += String.fromCharCode(...bytes.subarray(offset, offset + 16384));
+      }
+      tdWorkbook = { name: workbook.name, data: btoa(binary) };
+    }
+    return new Blob([JSON.stringify({ version: 1, ...workspace, tdWorkbook })], { type: 'application/json' });
+  }
+
+  async function readProject(file) {
+    const invalid = () => new Error('Could not read this RouteDesk DXF project.');
+    let project;
+    try { project = JSON.parse(await file.text()); } catch (e) { throw invalid(); }
+    const record = value => value && typeof value === 'object' && !Array.isArray(value);
+    const traceId = value => typeof value === 'string' && /^T\d+$/.test(value);
+    const idList = values => Array.isArray(values) && values.every(traceId) && new Set(values).size === values.length;
+    const point = value => Array.isArray(value) && value.length === 2 && value.every(Number.isFinite);
+    const stroke = value => record(value) && Number.isFinite(value.page) &&
+      Array.isArray(value.points) && value.points.every(point) &&
+      (value.stops === undefined || (Array.isArray(value.stops) && value.stops.every(i => Number.isInteger(i) && i >= 0 && i < value.points.length)));
+    const edits = value => record(value) && Array.isArray(value.removed) && value.removed.every(tag => typeof tag === 'string') &&
+      Array.isArray(value.added) && value.added.every(entry => record(entry) && typeof entry.value === 'string');
+    if (!record(project) || project.version !== 1 || typeof project.name !== 'string' || !project.name ||
+        typeof project.dxfText !== 'string' || !project.dxfText || !traceId(project.active) ||
+        !idList(project.order) || !idList(project.selection) || !record(project.labels) ||
+        !Object.entries(project.labels).every(([id, label]) => traceId(id) && typeof label === 'string' && !/[\r\n]/.test(label)) ||
+        !record(project.traces) || !Object.entries(project.traces).every(([id, strokes]) => traceId(id) && Array.isArray(strokes) && strokes.every(stroke)) ||
+        !record(project.edits) || !Object.entries(project.edits).every(([id, entry]) => traceId(id) && edits(entry))) throw invalid();
+
+    let workbook = null, data = null;
+    if (project.tdWorkbook) {
+      const { name, data: encoded } = project.tdWorkbook;
+      if (typeof name !== 'string' || typeof encoded !== 'string') throw invalid();
+      let bytes;
+      try { bytes = Uint8Array.from(atob(encoded), char => char.charCodeAt(0)); } catch (e) { throw invalid(); }
+      workbook = new File([bytes], name);
+      data = await readTagData(workbook);
+    }
+    return { ...project, workbook, data };
+  }
+
   window.RouteDeskDxf = {
     readFile,
-    parseFile(TR, text) { tdData = null; try { return buildScene(parse(TR, text), text); } catch (e) { if (e && /^No drawable/.test(e.message)) throw e; throw new Error('Could not read this DXF: ' + (e && e.message ? e.message : e)); } },
+    parseFile(TR, text) { try { return buildScene(parse(TR, text), text); } catch (e) { if (e && /^No drawable/.test(e.message)) throw e; throw new Error('Could not read this DXF: ' + (e && e.message ? e.message : e)); } },
     traceScene,
     tagPos,      // TagPos.rep lines for a marked trace
+    openReportPreview,
     tagData: tagDataInfo,   // is a TD workbook added (page x / page y)
     zipFiles,    // [{ name, text }] -> .zip Blob (Export all)
-    loadTagData: async file => { tdData = await readTagData(file); bumpApp(); return tdData; },
-    clearTagData: () => { tdData = null; bumpApp(); },
+    loadTagData: async file => {
+      const request = ++tdRequest;
+      const data = await readTagData(file);
+      if (request === tdRequest) { tdData = data; tdFile = file; bumpApp(); }
+      return data;
+    },
+    clearTagData: () => { tdRequest++; tdData = tdFile = null; bumpApp(); },
+    saveProject,
+    readProject,
+    autosave,
+    restoreProjectWorkbook: project => { tdRequest++; tdData = project?.data ?? null; tdFile = project?.workbook ?? null; },
     tolerance: () => currentTolerance,
     focusTag: id => !!(activeView && activeView.focusTag(id)),
     zoomBy: f => { if (activeView) activeView.zoomBy(f); },

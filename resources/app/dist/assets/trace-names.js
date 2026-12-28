@@ -1,29 +1,118 @@
 /* RouteDesk - route names for traces.
-   Double-click a trace in the left panel to rename it. A named trace is exported / copied as
-       <name>
-       <tag ids, comma separated>
-   Names are remembered on this computer, per drawing file. */
+   Double-click a trace in the left panel to rename it. Tags.rep holds, for every exported trace (route),
+   a line <route name>|<number of tags> and on the next line that route's tag numbers, comma separated. */
 (function () {
   'use strict';
-  var STORE = 'routedesk-trace-names';
   var names = {};
-  try { names = JSON.parse(localStorage.getItem(STORE) || '{}') || {}; } catch (e) { names = {}; }
   var key = function (file, id) { return String(file || '') + '|' + id; };
-  var save = function () { try { localStorage.setItem(STORE, JSON.stringify(names)); } catch (e) { /* storage unavailable: names last for this session */ } };
 
   function get(file, id, fallback) { var n = names[key(file, id)]; return n ? n : fallback; }
   function set(file, id, value) {
     var v = String(value == null ? '' : value).replace(/[\r\n]+/g, ' ').trim();
     if (v) names[key(file, id)] = v; else delete names[key(file, id)];
-    save();
     if (typeof api.bump === 'function') api.bump();
   }
 
   /* text that goes to Tags.rep / the clipboard */
-  function format(file, id, tags) {
-    var line = tags.join(',');
-    var n = names[key(file, id)];
-    return n ? n + '\n' + line : line;
+  function format(file, groups) {
+    return groups.map(({ id, tags }) => {
+      const label = get(file, id, 'Trace ' + id.slice(1)).replace(/[|\r\n]+/g, ' ').trim() || 'Trace ' + id.slice(1);
+      const ids = tags.map(tag => tag.match(/^R-(\d+)$/i)?.[1]).filter(Boolean);
+      return label + '|' + ids.length + '\n' + ids.join(',');
+    }).join('\n');
+  }
+
+  const orderStore = 'routedesk-trace-order-v1';
+  let orders = {};
+  try { orders = JSON.parse(localStorage.getItem(orderStore) || '{}') || {}; } catch (e) { /* use the default order */ }
+
+  function orderedTraces(drawing, ids) {
+    const saved = (orders[drawing] || []).filter(id => ids.includes(id));
+    return [...saved, ...ids.filter(id => !saved.includes(id))];
+  }
+
+  function restoreTraceLayout(drawing, labels, order) {
+    for (const [id, label] of Object.entries(labels)) names[key(drawing, id)] = label;
+    orders[drawing] = order;
+  }
+
+  function moveTrace(drawing, ids, from, to, after) {
+    const order = ids.filter(id => id !== from);
+    order.splice(order.indexOf(to) + Number(after), 0, from);
+    orders[drawing] = order;
+    try { localStorage.setItem(orderStore, JSON.stringify(orders)); } catch (e) { /* keep the order for this session */ }
+    api.bump?.();
+    return order;
+  }
+
+  function holdTrace(event, onDrop) {
+    if (event.button !== 0 || event.shiftKey || event.target.closest('input')) return;
+    const card = event.currentTarget.closest('[data-trace-id]');
+    const list = card.parentElement, rect = card.getBoundingClientRect();
+    const startX = event.clientX, startY = event.clientY, pointer = event.pointerId;
+    let floating, target, after, slots, sourceIndex;
+    const suppressClick = ev => { ev.preventDefault(); ev.stopPropagation(); };
+    const timer = window.setTimeout(() => {
+      if (!card.isConnected) return;
+      const listTop = list.getBoundingClientRect().top;
+      const cards = [...list.querySelectorAll('[data-trace-id]')];
+      sourceIndex = cards.indexOf(card);
+      slots = cards.filter(other => other !== card).map(other => {
+        const box = other.getBoundingClientRect();
+        return { card: other, midpoint: box.top + box.height / 2 - listTop };
+      });
+      floating = card.cloneNode(true);
+      floating.classList.add('trace-floating');
+      floating.setAttribute('aria-hidden', 'true');
+      floating.inert = true;
+      Object.assign(floating.style, { left: rect.left + 'px', top: rect.top + 'px', width: rect.width + 'px' });
+      list.append(floating);
+      card.classList.add('trace-drag-source');
+      window.addEventListener('click', suppressClick, { capture: true, once: true });
+    }, 400);
+
+    function move(ev) {
+      if (ev.pointerId !== pointer) return;
+      const dx = ev.clientX - startX, dy = ev.clientY - startY;
+      if (!floating) {
+        if (Math.hypot(dx, dy) > 7) finish();
+        return;
+      }
+      floating.style.transform = `translate(${dx}px, ${dy}px)`;
+      const bounds = list.getBoundingClientRect();
+      const y = ev.clientY - bounds.top;
+      let index = slots.findIndex(slot => y < slot.midpoint);
+      if (index < 0) index = slots.length;
+      const nextAfter = index === slots.length;
+      const withinList = ev.clientX >= bounds.left && ev.clientX <= bounds.right &&
+        y >= -rect.height && y <= bounds.height + rect.height;
+      const nextTarget = withinList && index !== sourceIndex ? slots[nextAfter ? index - 1 : index]?.card : null;
+      if (target === nextTarget && after === nextAfter) return;
+      target?.classList.remove('trace-drop-before', 'trace-drop-after');
+      target = nextTarget;
+      after = nextAfter;
+      target?.classList.add(after ? 'trace-drop-after' : 'trace-drop-before');
+    }
+
+    function finish(ev) {
+      if (ev?.pointerId !== undefined && ev.pointerId !== pointer) return;
+      window.clearTimeout(timer);
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', finish);
+      window.removeEventListener('pointercancel', finish);
+      window.removeEventListener('blur', finish);
+      if (!floating) return;
+      floating.remove();
+      card.classList.remove('trace-drag-source');
+      target?.classList.remove('trace-drop-before', 'trace-drop-after');
+      window.setTimeout(() => window.removeEventListener('click', suppressClick, true), 0);
+      if (ev?.type === 'pointerup' && target) onDrop(card.dataset.traceId, target.dataset.traceId, after);
+    }
+
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', finish);
+    window.addEventListener('pointercancel', finish);
+    window.addEventListener('blur', finish);
   }
 
   /* label shown on the trace card; double-click to rename */
@@ -109,6 +198,6 @@
     ev.preventDefault(); U.undo();
   }, true);
 
-  var api = { get: get, set: set, format: format, Label: Label, menu: menu, bump: null };
+  var api = { get: get, set: set, format: format, Label: Label, menu: menu, orderedTraces, restoreTraceLayout, moveTrace, holdTrace, bump: null };
   window.RouteDeskNames = api;
 })();
