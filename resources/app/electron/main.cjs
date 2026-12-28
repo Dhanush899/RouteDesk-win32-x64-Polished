@@ -8,6 +8,9 @@ const { app, BrowserWindow, shell } = require('electron');
 app.setPath('userData', path.join(app.getPath('appData'), 'RouteDesk'));
 
 const webRoot = path.resolve(__dirname, '..', 'dist');
+// new page files from GitHub without a new zip (see updater.cjs); set up once the app is ready
+const createUpdater = require('./updater.cjs');
+let updater = null;
 const mimeTypes = {
   '.css': 'text/css; charset=utf-8',
   '.html': 'text/html; charset=utf-8',
@@ -40,6 +43,12 @@ function startLocalServer() {
       response.writeHead(400).end('Bad request');
       return;
     }
+    if (pathname.startsWith('/__update/')) {
+      if (!updater) { response.writeHead(404).end('Not found'); return; }
+      updater.handle(pathname, response).then(done => { if (!done) response.writeHead(404).end('Not found'); })
+        .catch(() => { if (!response.headersSent) response.writeHead(500).end('Update check failed'); });
+      return;
+    }
     if (pathname === '/') pathname = '/index.html';
     const filePath = path.resolve(webRoot, `.${pathname}`);
     const relative = path.relative(webRoot, filePath);
@@ -47,7 +56,8 @@ function startLocalServer() {
       response.writeHead(403).end('Forbidden');
       return;
     }
-    fs.stat(filePath, (statError, stat) => {
+    const servedPath = (updater && updater.resolve(relative)) || filePath;      // an updated copy, when there is one
+    fs.stat(servedPath, (statError, stat) => {
       if (statError || !stat.isFile()) {
         response.writeHead(404).end('Not found');
         return;
@@ -61,7 +71,7 @@ function startLocalServer() {
         'X-Frame-Options': 'DENY',
       });
       if (request.method === 'HEAD') response.end();
-      else fs.createReadStream(filePath).pipe(response);
+      else fs.createReadStream(servedPath).pipe(response);
     });
   });
   return new Promise((resolve, reject) => {
@@ -74,6 +84,7 @@ function startLocalServer() {
 }
 
 async function createWindow() {
+  if (!updater) updater = createUpdater({ app, appRoot: path.resolve(__dirname, '..') });
   const port = await startLocalServer();
   const window = new BrowserWindow({
     width: 1600,
@@ -95,6 +106,7 @@ async function createWindow() {
     return { action: 'deny' };
   });
   await window.loadURL(`http://127.0.0.1:${port}/`);
+  updater.start();
 }
 
 if (!hasSingleInstanceLock) {
