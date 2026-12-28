@@ -29,3 +29,25 @@ button.pd-search-hint:hover{border-color:#f3c9c2;background:#fff4f0}
 .theme-dark .trace-list-tools{color:#9aa8b5}
 .theme-dark .trace-select-all{background:#1b2733;border-color:#344351;color:#dce4eb}
 .theme-dark .trace-select-all:hover{border-color:#9e5147;background:#352c2d;color:#f4a094}
+/* tags windows: the route-tag list is taller (and can be pulled taller by its corner); the pop-up is larger */
+.tag-list-wrap{flex:0 0 auto;height:300px;min-height:160px;max-height:none;resize:vertical}
+.tag-list{max-height:none;flex:1 1 auto;min-height:0}
+.dxfpro-report-dialog{width:min(1180px,calc(100vw - 40px));height:min(860px,calc(100vh - 40px))}
+.dxfpro-report-dialog pre{font-size:14px;line-height:1.65}
+/* KAVACH settings */
+.dxfpro-report-dialog.pd-kavach{width:min(920px,calc(100vw - 40px));height:fit-content;max-height:calc(100vh - 40px)}
+.pd-kv-body{display:grid;grid-template-columns:1fr 1fr;gap:14px 26px;overflow:auto;min-height:0}
+.pd-kv-body section{min-width:0}
+.pd-kv-wide{grid-column:1 / -1}
+.pd-kv-body h3{margin:0 0 8px;font:700 11px/1.3 var(--mono,Consolas,monospace);letter-spacing:.06em;text-transform:uppercase;color:#de4c3e}
+.pd-kv-field{display:grid;grid-template-columns:minmax(0,1fr) 160px;gap:10px;align-items:center;margin-bottom:6px;font-size:12px}
+.pd-kv-field input,.pd-kv-field select,.pd-kavach textarea{font:inherit;font-size:12px;padding:6px 8px;border:1px solid #c5d0da;border-radius:6px;background:#fff;color:inherit;width:100%;box-sizing:border-box}
+.pd-kavach textarea{font-family:var(--mono,Consolas,monospace);min-height:72px;resize:vertical}
+.dxfpro-report-dialog .pd-kv-note{font-size:11px;color:#778392;margin:6px 0 0;max-height:none}
+.dxfpro-report-dialog .pd-kv-msg{font-size:12px;font-weight:600;margin:0 0 6px;max-height:none}
+.pd-kv-msg.ok{color:#168c61}
+.pd-kv-msg.bad{color:#b45309}
+.pd-kv-warns{margin:0;padding-left:18px;font-size:11.5px;line-height:1.5;max-height:200px;overflow:auto}
+.pd-kavach footer{display:flex;justify-content:flex-end}
+.dxfpro-report-dialog .pd-kv-save{background:#315c78;border-color:#274d67;color:#fff}
+.dxfpro-report-dark .pd-kv-field input,.dxfpro-report-dark .pd-kv-field select,.dxfpro-report-dark textarea{background:#111923;border-color:#4b5e70}

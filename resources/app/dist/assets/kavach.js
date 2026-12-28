@@ -1,0 +1,518 @@
+/* KAVACH tag data tool, calculation part (from KAVACH_Tag_Tool_1.html, unchanged): reads the RFID layout DXF and
+   encodes every tag's Page X / Page Y (Annexure-D fields, CRC-30/CDMA). Pumped Desk uses it for page x / page y
+   when no TD workbook is added, and for the Tag data (.xlsx) export. */
+/* KAVACH RFID layout (DXF text) -> Page X / Page Y. Same rules as kavach_layout.py. No dependencies. */
+const Kavach = (() => {
+  // ---------- tag encoder (Annexure-D) ----------
+  const HEAD = [["type",4],["version",2],["uid",10],["abs_loc",23],["tin_nom",8],["tin_rev",8]];
+  const TAIL = [["dup",1],["comm_nom",1],["comm_rev",1]];
+  const LAYOUT = {
+    9: [...HEAD,["stn_nom",16],["stn_rev",16],["sec_nom",2],["sec_rev",2],["placement",4],...TAIL],
+    10: [...HEAD,["sec_nom",2],["sec_rev",2],["placement",4],["lc_approach",2],["lc_dir",1],["gate_id",10],
+         ["gate_alpha",3],["gate_type",1],["gate_dist",10],["whistle",1],["whistle_type",1],["fill",3],...TAIL],
+    11: [...HEAD,["adj1",8],["adj2",8],["adj3",8],["adj4",8],["adj5",8],["dup",1],["fill",2]],
+    12: [...HEAD,["abs_loc2",23],["reset1",3],["reset2",3],["corr_type",1],["reserved1",2],["sec_nom",2],
+         ["sec_rev",2],["reserved2",4],...TAIL]};
+  const OPTIONAL = new Set(["fill","reserved1","reserved2"]);
+  const M64 = (1n << 64n) - 1n, M34 = (1n << 34n) - 1n;
+
+  function crc30(payload) {               // CRC-30/CDMA over 13 bytes, lowest byte first
+    let crc = 0x3FFFFFFF;
+    for (let i = 0n; i < 13n; i++) {
+      crc ^= Number((payload >> (8n * i)) & 255n) << 22;
+      for (let k = 0; k < 8; k++) crc = ((crc & 0x20000000) ? (crc << 1) ^ 0x2030B9C7 : crc << 1) & 0x3FFFFFFF;
+    }
+    return crc ^ 0x3FFFFFFF;
+  }
+  function encode(tag) {
+    let p = 0n, shift = 0n;
+    for (const [name, w] of LAYOUT[tag.type]) {
+      const v = tag[name] ?? (OPTIONAL.has(name) ? 0 : undefined);
+      if (!Number.isInteger(v) || v < 0 || v >= 2 ** w)
+        throw new Error(`Tag R-${tag.uid}: ${name} = ${v} does not fit in ${w} bits`);
+      p |= BigInt(v) << shift; shift += BigInt(w);
+    }
+    const crc = crc30(p), hex = (n, l) => n.toString(16).padStart(l, "0");
+    return {page_x: hex(p & M64, 16), page_y: hex(p >> 64n | BigInt(crc) << 34n, 16), crc: hex(crc, 8)};
+  }
+  function decode(px, py) {
+    let p = BigInt("0x" + px) | (BigInt("0x" + py) & M34) << 64n;
+    const f = LAYOUT[Number(p & 15n)];
+    if (!f) throw new Error(`Unknown tag type in ${px}`);
+    const tag = {};
+    for (const [name, w] of f) { tag[name] = Number(p & ((1n << BigInt(w)) - 1n)); p >>= BigInt(w); }
+    return tag;
+  }
+
+  // ---------- DXF reader ----------
+  function decodeBytes(buf) {
+    const b = new Uint8Array(buf);
+    const start = new TextDecoder("latin1").decode(b.subarray(0, 60000));
+    if (start.startsWith("AutoCAD Binary DXF")) throw new Error("This is a binary DXF. Save it as an ASCII (text) DXF and try again.");
+    if (/^AC10\d\d/.test(start)) throw new Error("This is a DWG file. Save it as DXF in your CAD program and try again.");
+    if (!/^\s*(0|999)\s*\r?\n/.test(start) || !/SECTION/.test(start)) throw new Error("This is not a DXF file.");
+    const ver = +(start.match(/\$ACADVER\s+1\s+AC(\d+)/) || [0, 0])[1];
+    const cp = (start.match(/\$DWGCODEPAGE\s+3\s+ANSI_(\d+)/) || [0, "1252"])[1];
+    let enc = ver >= 1021 ? "utf-8" : "windows-" + cp;
+    try { return new TextDecoder(enc).decode(b); } catch { return new TextDecoder("windows-1252").decode(b); }
+  }
+  const plainMtext = s => s
+    .replace(/\\U\+([0-9A-Fa-f]{4})/g, (_, h) => String.fromCharCode(parseInt(h, 16)))
+    .replace(/\\\\/g, "\u0001").replace(/\\P/g, "\n").replace(/\\~/g, " ")
+    .replace(/\\S([^;]*);/g, (_, a) => a.replace(/[\^#]/, "/"))
+    .replace(/\\[ACcFfHQTWp][^;]*;/g, "").replace(/\\[LlOoKkNX]/g, "")
+    .replace(/\\([{}])/g, (_, c) => c === "{" ? "\u0002" : "\u0003").replace(/[{}]/g, "")
+    .replace(/%%[cC]/g, "\u2300").replace(/%%[dD]/g, "\u00b0").replace(/%%[pP]/g, "\u00b1")
+    .replace(/\u0001/g, "\\").replace(/\u0002/g, "{").replace(/\u0003/g, "}");
+
+  function readDxf(text) {
+    const lines = text.split(/\r\n|\n|\r/), ents = [], order = new Map(), layers = new Map();
+    let section = null, cur = null;
+    const done = () => {
+      if (!cur) return;
+      if (cur.type === "SORTENTSTABLE") {
+        let e = null;
+        for (const [c, v] of cur.g) if (c === 331 || c === 5) { if (c === 331) e = v; else if (c === 5 && e) { order.set(e, parseInt(v, 16)); e = null; } }
+      } else if (cur.type === "LAYER") {
+        const at = c => cur.g.find(q => q[0] === c)?.[1];
+        layers.set((at(2) || "").toUpperCase(), at(420) !== undefined ? [null, +at(420)] : [Math.abs(+at(62) || 7), null]);
+      } else if (!cur.g.some(([c, v]) => c === 67 && +v === 1)) ents.push(cur);
+      cur = null;
+    };
+    const keep = new Set(["TEXT","MTEXT","LWPOLYLINE","HATCH","DIMENSION"]);
+    for (let i = 0; i + 1 < lines.length; i += 2) {
+      const code = +lines[i], v = lines[i + 1];
+      if (code === 0) {
+        done();
+        const t = v.trim();
+        if (t === "SECTION") section = (lines[i + 3] || "").trim();
+        else if (t === "ENDSEC") section = null;
+        else if ((section === "ENTITIES" && keep.has(t)) || (section === "OBJECTS" && t === "SORTENTSTABLE") || (section === "TABLES" && t === "LAYER"))
+          cur = {type: t, g: []};
+      } else if (cur) cur.g.push([code, code === 1 || code === 3 ? v : v.trim()]);
+    }
+    done();
+    for (const e of ents) e.get = (c, d) => { const x = e.g.find(q => q[0] === c); return x ? x[1] : d; };
+    ents.forEach((e, i) => { const h = e.get(5, "0"); e.i = i; e.z = order.get(h) ?? parseInt(h, 16);
+      const own = +e.get(62, 256), rgb = e.get(420);           // colour as seen: own colour, or the layer's
+      e.seen = rgb !== undefined ? [null, +rgb] : own === 256 ? layers.get(e.get(8, "0").toUpperCase()) || [7, null] : [own, null]; });
+    return ents;
+  }
+
+  // ---------- geometry ----------
+  const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+  function segDist(p, a, b) {
+    const dx = b[0] - a[0], dy = b[1] - a[1], l = dx * dx + dy * dy;
+    const t = l ? Math.max(0, Math.min(1, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / l)) : 0;
+    return Math.hypot(p[0] - a[0] - t * dx, p[1] - a[1] - t * dy);
+  }
+  const edges = P => P.map((p, i) => [P[i ? i - 1 : P.length - 1], p]);
+  function inside(p, P) {
+    let c = false;
+    for (const [a, b] of edges(P))
+      if ((a[1] > p[1]) !== (b[1] > p[1]) && p[0] < (b[0] - a[0]) * (p[1] - a[1]) / (b[1] - a[1]) + a[0]) c = !c;
+    return c;
+  }
+  const polyDist = (p, P) => inside(p, P) ? 0 : Math.min(...edges(P).map(([a, b]) => segDist(p, a, b)));
+  const cross = (a, b, c) => (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+  function polyPolyDist(A, B, limit) {     // Infinity when certainly further than limit
+    const p = A.box, q = B.box;
+    if (Math.max(p[0] - q[2], q[0] - p[2], p[1] - q[3], q[1] - p[3]) >= limit) return Infinity;
+    if (inside(A[0], B) || inside(B[0], A)) return 0;
+    let m = Infinity;
+    for (const [a, b] of edges(A)) for (const [c, d] of edges(B)) {
+      if (cross(a, b, c) * cross(a, b, d) < 0 && cross(c, d, a) * cross(c, d, b) < 0) return 0;
+      m = Math.min(m, segDist(a, c, d), segDist(b, c, d), segDist(c, a, b), segDist(d, a, b));
+    }
+    return m;
+  }
+  const area2 = P => edges(P).reduce((s, [a, b]) => s + a[0] * b[1] - b[0] * a[1], 0);
+  function centroid(P) {
+    const o = P[0], a = area2(P); let x = 0, y = 0;
+    for (const [p, q] of edges(P)) {
+      const k = (p[0] - o[0]) * (q[1] - o[1]) - (q[0] - o[0]) * (p[1] - o[1]);
+      x += (p[0] + q[0] - 2 * o[0]) * k; y += (p[1] + q[1] - 2 * o[1]) * k;
+    }
+    return a ? [o[0] + x / (3 * a), o[1] + y / (3 * a)] : o;
+  }
+  function arc(c, r, a0, a1) {             // radians, a0 -> a1 in either direction
+    const n = Math.max(4, Math.ceil(Math.abs(a1 - a0) / .1));
+    return Array.from({length: n + 1}, (_, i) => { const a = a0 + (a1 - a0) * i / n; return [c[0] + r * Math.cos(a), c[1] + r * Math.sin(a)]; });
+  }
+  function bulgeArc(a, b, k) {
+    const th = 4 * Math.atan(k), d = dist(a, b), r = d / 2 / Math.sin(th / 2);
+    const m = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2], h = r * Math.cos(th / 2);
+    const c = [m[0] - h * (b[1] - a[1]) / d, m[1] + h * (b[0] - a[0]) / d];
+    const s = Math.atan2(a[1] - c[1], a[0] - c[0]);
+    return arc(c, Math.abs(r), s, s + th);
+  }
+  function spline(deg, U, P, W) {          // de Boor on homogeneous points
+    const H = P.map((p, i) => [p[0] * W[i], p[1] * W[i], W[i]]), out = [], n = P.length * 16;
+    const lo = U[deg], hi = U[P.length];
+    for (let s = 0; s <= n; s++) {
+      const u = lo + (hi - lo) * s / n; let k = deg;
+      while (k < P.length - 1 && u >= U[k + 1]) k++;
+      const d = Array.from({length: deg + 1}, (_, j) => H[j + k - deg].slice());
+      for (let r = 1; r <= deg; r++) for (let j = deg; j >= r; j--) {
+        const den = U[j + 1 + k - r] - U[j + k - deg], a = den ? (u - U[j + k - deg]) / den : 0;
+        for (let q = 0; q < 3; q++) d[j][q] = (1 - a) * d[j - 1][q] + a * d[j][q];
+      }
+      out.push([d[deg][0] / d[deg][2], d[deg][1] / d[deg][2]]);
+    }
+    return out;
+  }
+  function hatchLoops(e) {
+    const g = e.g; let i = g.findIndex(q => q[0] === 91); const loops = [];
+    if (i < 0) return loops;
+    let n = +g[i++][1];
+    const find = c => { while (i < g.length && g[i][0] !== c) i++; if (i >= g.length) throw new Error("A coloured fill in this DXF could not be read."); return +g[i++][1]; };
+    const pt = (x, y) => [find(x), find(y)];
+    while (n-- > 0) {
+      const flag = find(92);
+      if (flag & 2) {
+        find(72); find(73); const m = find(93), V = [];
+        for (let k = 0; k < m; k++) { const p = pt(10, 20); let b = 0; if (g[i] && g[i][0] === 42) b = +g[i++][1]; V.push([...p, b]); }
+        const L = [];
+        V.forEach((v, k) => { L.push([v[0], v[1]]); const w = V[(k + 1) % m];
+          if (Math.abs(v[2]) > 1e-9 && dist(v, w) > 1e-9) L.push(...bulgeArc(v, w, v[2]).slice(1, -1)); });
+        loops.push(L);
+      } else {
+        const m = find(93), E = [];
+        for (let k = 0; k < m; k++) {
+          const t = find(72);
+          if (t === 1) E.push([pt(10, 20), pt(11, 21)]);
+          else if (t === 2 || t === 3) {
+            const c = pt(10, 20), ax = t === 3 ? pt(11, 21) : null, r = find(40), rad = Math.PI / 180;
+            let a = find(50) * rad, b = find(51) * rad; const ccw = find(73);
+            if (b <= a) b += 2 * Math.PI;
+            if (!ccw) { a = -a; b = -b; }
+            E.push(t === 2 ? arc(c, r, a, b) : arc([0, 0], 1, a, b).map(([x, y]) => [c[0] + x * ax[0] - y * r * ax[1], c[1] + x * ax[1] + y * r * ax[0]]));
+          } else if (t === 4) {
+            const deg = find(94), rat = find(73); find(74); const nk = find(95), nc = find(96);
+            const U = Array.from({length: nk}, () => find(40)), P = [], W = [];
+            for (let q = 0; q < nc; q++) { P.push(pt(10, 20)); W.push(rat && g[i] && g[i][0] === 42 ? +g[i++][1] : 1); }
+            E.push(spline(deg, U, P, W));
+          }
+        }
+        while (E.length) {                 // join the edges into closed loops
+          let L = E.shift().slice(), hit = true;
+          while (hit && dist(L[0], L[L.length - 1]) > 1e-4) {
+            hit = false;
+            const end = L[L.length - 1];
+            for (let k = 0; k < E.length; k++) {
+              const s = E[k];
+              if (dist(s[0], end) < 1e-3) { L = L.concat(s.slice(1)); E.splice(k, 1); hit = true; break; }
+              if (dist(s[s.length - 1], end) < 1e-3) { L = L.concat(s.slice(0, -1).reverse()); E.splice(k, 1); hit = true; break; }
+            }
+          }
+          loops.push(L);
+        }
+      }
+    }
+    return loops;
+  }
+
+  // ---------- drawing ----------
+  const DEFAULTS = {version: 1, lc_approach: 0, gate_type: 0, whistle: 1, whistle_type: 0, corr_type: 0};
+  const by = (...f) => (a, b) => { for (const g of f) { const x = g(a), y = g(b); if (x < y) return -1; if (x > y) return 1; } return 0; };
+  const least = (list, f) => list.reduce((m, x) => { const v = f(x); return !m || v < m[0] ? [v, x] : m; }, null)?.[1];
+  const COMM = /^(.+?)\s+COMM\.?\s+(?:ENTRY|EXIT)$/;
+
+  function readTexts(ents) {
+    return ents.filter(e => e.type === "TEXT" || e.type === "MTEXT").map(e => {
+      const m = e.type === "MTEXT";
+      const raw = m ? e.g.filter(q => q[0] === 3 || q[0] === 1).map(q => q[1]).join("") : e.get(1, "");
+      const rot = m && e.get(11) !== undefined ? Math.atan2(+e.get(21, 0), +e.get(11)) : +e.get(50, 0) * Math.PI / 180;
+      const s = (m ? plainMtext(raw) : raw).trim(), h = +e.get(40, 1), xy = [+e.get(10, 0), +e.get(20, 0)];
+      const w = s.length * h * .42, c = Math.cos(rot), n = Math.sin(rot);
+      return {s, xy, rot, h, mid: [xy[0] + w * c - h / 2 * n, xy[1] + w * n + h / 2 * c]};
+    });
+  }
+  function open(buf) {
+    const ents = readDxf(typeof buf === "string" ? buf : decodeBytes(buf)), texts = readTexts(ents);
+    const seen = new Map();
+    for (const t of texts) { const m = t.s.match(COMM); if (m) { const n = m[1].trim(); seen.set(n, [...(seen.get(n) || []), t.xy[0]]); } }
+    const xs = texts.filter(t => /^R\s*-\s*\d+$/.test(t.s)).map(t => t.xy[0]), mid = xs.reduce((a, b) => a + b, 0) / (xs.length || 1);
+    const home = [...seen].find(([, x]) => x.some(v => v < mid) && x.some(v => v >= mid));
+    const title = [...new Set(texts.flatMap(t => t.s.match(/\b[A-Z0-9]+_TTL_\S+/g) || []))].join(", ") || null;
+    return {ents, texts, title, stations: [...seen.keys()].sort(), home: home ? home[0] : [...seen.keys()][0] ?? null, labels: xs.length};
+  }
+
+  function solve(doc, cfg) {
+    const {ents, texts} = doc, warnings = [], warn = (uid, message) => warnings.push({uid, message});
+    const polylines = ents.filter(e => e.type === "LWPOLYLINE").map(e => {
+      const pts = []; let x = null;
+      for (const [c, v] of e.g) { if (c === 10) x = +v; else if (c === 20 && x !== null) { const p = [x, +v]; if (!pts.length || dist(p, pts[pts.length - 1]) > .05) pts.push(p); x = null; } }
+      if (pts.length > 1 && dist(pts[0], pts[pts.length - 1]) < .3) pts.pop();
+      const [index, rgb] = e.seen;
+      const red = index === 1 || (rgb !== null && (rgb >> 16) > 180 && (rgb >> 8 & 255) < 90 && (rgb & 255) < 90);
+      return [pts, red];
+    });
+
+    // tracks and TINs
+    const raw = [];
+    for (const e of ents.filter(e => e.type === "HATCH").sort(by(e => e.z, e => e.i))) {
+      const colour = e.get(420) !== undefined ? +e.get(420) : -e.get(62, 256);
+      for (const L of hatchLoops(e)) {
+        if (L.length > 1 && dist(L[0], L[L.length - 1]) < 1e-6) L.pop();
+        if (L.length < 3 || Math.abs(area2(L)) / 2 < 8) continue;
+        L.box = [Math.min(...L.map(p => p[0])), Math.min(...L.map(p => p[1])), Math.max(...L.map(p => p[0])), Math.max(...L.map(p => p[1]))];
+        raw.push([colour, L]);
+      }
+    }
+    if (!raw.length) throw new Error("No coloured track fills were found on this drawing.");
+    const group = raw.map((_, i) => i), root = i => { while (group[i] !== i) i = group[i]; return i; };
+    raw.forEach(([c, g], i) => { for (let j = 0; j < i; j++) if (raw[j][0] === c && polyPolyDist(raw[j][1], g, 1.5) < 1.5) group[root(i)] = root(j); });
+    const tinOf = new Map();
+    for (const t of texts) {
+      const m = t.s.match(/^\(\s*N\s*-\s*(\d+)\s*\)$/); if (!m) continue;
+      const r = root(least(raw.map((_, i) => i), i => polyDist(t.mid, raw[i][1])));
+      if (tinOf.has(r) && tinOf.get(r) !== +m[1]) warn(null, `track fill has two TIN labels: ${tinOf.get(r)} and ${m[1]}`);
+      tinOf.set(r, +m[1]);
+    }
+    for (let again = true; again;) {       // a track interrupted where another line crosses over it
+      again = false;
+      raw.forEach(([c, g], i) => {
+        if (tinOf.has(root(i))) return;
+        let best = null;
+        raw.forEach(([c2, g2], j) => { if (c2 === c && tinOf.has(root(j))) { const d = polyPolyDist(g2, g, 15), t = tinOf.get(root(j)); if (d < 15 && (!best || d < best[0] || (d === best[0] && t < best[1]))) best = [d, t]; } });
+        if (best) { tinOf.set(root(i), best[1]); again = true; }
+      });
+    }
+    const fills = raw.map(([, g], i) => [g, tinOf.get(root(i)) || 0]);
+    const tinAt = (p, uid) => {
+      let near = fills.map(([g, t], i) => [polyDist(p, g), -i, t]).filter(n => n[0] <= 1).map(n => [Math.round(n[0] * 100), n[1], n[2]]).sort(by(n => n[0], n => n[1]));
+      if (near.length && !near[0][2]) {
+        const lab = near.filter(n => n[2] && n[0] === near[0][0]);
+        warn(uid, lab.length ? "unlabelled fill drawn over the track; used the labelled track beneath it" : "track fill beside the tag has no TIN label; TIN set to 0");
+        if (lab.length) near = lab;
+      }
+      return near.length ? near[0][2] : 0;
+    };
+
+    // symbols
+    const shapes = [];
+    for (const [p] of polylines) {
+      const n = p.length, side = p.map((_, i) => dist(p[i], p[(i + 1) % n]));
+      if (n === 3) {
+        const opp = [side[1], side[2], side[0]], k = opp.indexOf(Math.min(...opp));
+        if (opp[k] > 2.5 && opp[k] < 6 && Math.max(...opp) > 4.5 && Math.max(...opp) < 9) {
+          const a = p[(k + 1) % 3], b = p[(k + 2) % 3], base = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2], l = dist(base, p[k]);
+          shapes.push([p, base, [(p[k][0] - base[0]) / l, (p[k][1] - base[1]) / l]]);
+        }
+      } else if (n === 4 && Math.min(...side) > 2.5 && Math.max(...side) < 9) shapes.push([p, centroid(p), null]);
+    }
+    const symbols = [];
+    for (const t of texts) if (/^[NSXGLTA]$/.test(t.s)) {
+      const tri = !"TA".includes(t.s), fit = shapes.filter(s => (s[2] !== null) === tri && polyDist(t.mid, s[0]) < .8);
+      if (fit.length) { const s = least(fit, s => dist(centroid(s[0]), t.mid)); symbols.push({letter: t.s, xy: s[1], axis: s[2], at: centroid(s[0])}); }
+    }
+
+    // labels
+    const labels = texts.filter(t => /^R\s*-\s*\d+$/.test(t.s)).map(t => [+t.s.match(/\d+/)[0], t]);
+    const kms = texts.filter(t => /^\d{1,4}\.\d{3}$/.test(t.s)).map(t => [Math.round(+t.s * 1000), t]);
+    const assign = (pairs, limit) => { const got = new Map(), used = new Set(); for (const [d, i, j] of pairs.sort(by(p => p[0], p => p[1], p => p[2]))) if (d < limit && !got.has(i) && !used.has(j)) { got.set(i, j); used.add(j); } return got; };
+    const p1 = [], p2 = [];
+    labels.forEach(([, t], i) => {
+      symbols.forEach((s, j) => p1.push([dist(t.mid, s.at), i, j]));
+      kms.forEach(([, k], j) => { if (Math.abs(Math.sin(t.rot - k.rot)) < .3) p2.push([dist(t.mid, k.mid), i, j]); });
+    });
+    const sym = assign(p1, 16), km = assign(p2, 7), tags = [], seen = new Set();
+    const drawn = new Set(labels.filter((_, i) => sym.has(i)).map(q => q[0]));
+    labels.forEach(([uid, t], i) => {
+      if (!sym.has(i) && drawn.has(uid)) return;               // the ID is only listed in a table here
+      if (seen.has(uid)) return warn(uid, "tag ID appears more than once on the drawing");
+      seen.add(uid);
+      if (!sym.has(i)) return warn(uid, "no tag symbol found beside the label; tag skipped");
+      const s = symbols[sym.get(i)], tag = {uid, letter: s.letter, xy: s.xy, axis: s.axis};
+      if (s.letter === "A") {
+        for (const n of [1, 2]) {
+          const near = [];
+          for (const k of texts) for (const m of k.s.matchAll(new RegExp(`ABS\\s*-?\\s*${n}\\s*[:=]\\s*-?\\s*(\\d+\\.\\d{3})`, "gi"))) near.push([dist(k.mid, t.mid), m[1]]);
+          const b = near.sort(by(q => q[0]))[0];
+          if (b && b[0] < 14) tag[n === 1 ? "abs_loc" : "abs_loc2"] = Math.round(+b[1] * 1000);
+        }
+      } else if (km.has(i)) tag.abs_loc = kms[km.get(i)][0];
+      if (tag.abs_loc === undefined || (s.letter === "A" && tag.abs_loc2 === undefined)) return warn(uid, "no location text found beside the label; tag skipped");
+      tags.push(tag);
+    });
+    if (!tags.length) throw new Error("No RFID tags (R-nnn labels with a symbol and location) were found on this drawing.");
+
+    // TIN on each side of a tag
+    for (const t of tags) {
+      const [x, y] = t.xy; let right, left;
+      if (t.axis) {
+        const f = [x + 3.5 * t.axis[0], y + 3.5 * t.axis[1]], b = [x - 2 * t.axis[0], y - 2 * t.axis[1]];
+        [right, left] = t.axis[0] > 0 ? [f, b] : [b, f];
+      } else {
+        const hit = Array.from({length: 36}, (_, k) => [x + 4 * Math.cos(Math.PI * k / 18), y + 4 * Math.sin(Math.PI * k / 18)]).filter(p => fills.some(([g]) => inside(p, g)));
+        right = least(hit, p => -p[0]) || [x + 4, y]; left = least(hit, p => p[0]) || [x - 4, y];
+      }
+      t.tin_nom = tinAt(right, t.uid); t.tin_rev = tinAt(left, t.uid);
+    }
+
+    // a tag parked away from the tracks (removed from the layout) must not be programmed
+    for (let i = tags.length - 1; i >= 0; i--) if (!"XS".includes(tags[i].letter) && !tags[i].tin_nom && !tags[i].tin_rev) {
+      warn(tags[i].uid, "not on any coloured track (removed tag?); left out");
+      tags.splice(i, 1);
+    }
+
+    // signal names: ahead of the tag, normally on the left of travel
+    const names = texts.filter(k => /^[SA]\d+(\s*\(FOG\))?$/.test(k.s)), pairs = [];
+    tags.forEach((t, i) => {
+      t.signal = null;
+      if (t.letter !== "S") return;
+      names.forEach((k, j) => {
+        const dx = k.mid[0] - t.xy[0], dy = k.mid[1] - t.xy[1], ahead = dx * t.axis[0] + dy * t.axis[1], side = dy * t.axis[0] - dx * t.axis[1];
+        if (ahead > -12 && ahead < 45 && Math.abs(side) < 27) pairs.push([Math.abs(ahead) + 1.5 * Math.abs(side) + (side < 0 ? 40 : 0), i, j]);
+      });
+    });
+    for (const [i, j] of assign(pairs, Infinity)) tags[i].signal = names[j].s.split("(")[0].trim();
+
+    // station IDs and section types
+    const ids = cfg.station_ids, home = cfg.station;
+    const comm = texts.map(t => [t.s.match(COMM), t.xy[0]]).filter(q => q[0]).map(([m, x]) => [m[1].trim(), x]);
+    for (const n of new Set([...comm.map(q => q[0]), home])) if (!Number.isInteger(ids[n])) throw new Error(`Enter the station ID for ${n}.`);
+    const centre = tags.reduce((s, t) => s + t.xy[0], 0) / tags.length;
+    const red = polylines.filter(([p, isRed]) => isRed && p.length === 4 && Math.abs(area2(p)) / 2 > 100).map(q => q[0]);
+    for (const t of tags) Object.assign(t, {stn_nom: ids[home], stn_rev: ids[home], sec_nom: 0, sec_rev: 0, comm_point: t.letter === "S" && red.some(g => inside(t.xy, g))});
+    const isAuto = t => (t.signal || "S")[0] === "A", touches = (t, tin) => t.tin_nom === tin || t.tin_rev === tin;
+    const auto = [...new Set(tags.filter(isAuto).flatMap(t => [t.tin_nom, t.tin_rev]))].sort((a, b) => a - b);
+    const approach = {left: new Map(), right: new Map()};
+    const split = (line, edge, left, key, inn, out, tin, what) => {
+      if (!edge.length) return warn(null, `TIN ${tin}: no ${what} found; ${key === "stn" ? "station ID" : "section type"} not split on this line`);
+      const nom = edge.filter(t => t.axis[0] > 0).map(t => t.xy[0]), rev = edge.filter(t => t.axis[0] < 0).map(t => t.xy[0]);
+      const nx = (nom.length ? nom : rev)[0], rx = (rev.length ? rev : nom)[0], [R, L] = left ? [inn, out] : [out, inn];
+      for (const t of line) { t[key + "_nom"] = t.xy[0] >= nx ? R : L; t[key + "_rev"] = t.xy[0] <= rx ? L : R; }
+    };
+    for (const tin of auto) {
+      const line = tags.filter(t => touches(t, tin)), a = line.filter(isAuto).map(t => t.xy[0]);
+      const left = a.reduce((s, v) => s + v, 0) / a.length < centre;
+      const pts = fills.filter(q => q[1] === tin).flatMap(q => q[0]), end = (left ? Math.min : Math.max)(...pts.map(p => p[0]));
+      const ys = pts.filter(p => Math.abs(p[0] - end) < 1).map(p => p[1]);
+      approach[left ? "left" : "right"].set(tin, ys.reduce((a, b) => a + b, 0) / ys.length);   // height at the drawing's edge
+      const other = comm.filter(([n, x]) => n !== home && (x < centre) === left).map(q => q[0]);
+      split(line, line.filter(t => t.comm_point), left, "stn", ids[home], other.length ? ids[other[0]] : ids[home], tin, "COMM. ENTRY/EXIT box");
+      const away = t => t.stn_nom !== ids[home] && t.stn_rev !== ids[home];
+      const sig = line.filter(t => (t.signal || "A")[0] === "S");
+      // outermost signal of a station in each direction; a neighbour's signals never bound this station
+      const ends = (g, l) => [g.filter(t => t.axis[0] > 0), g.filter(t => t.axis[0] < 0)].filter(q => q.length).map(q => least(q, t => l ? t.xy[0] : -t.xy[0]));
+      split(line, ends(sig.filter(t => !away(t)), left), left, "sec", 0, 2, tin, "station signal");
+      const theirs = ends(sig.filter(away), !left);
+      if (theirs.length) split(line.filter(away), theirs, !left, "sec", 0, 2, tin, "station signal");
+    }
+    if (!comm.some(q => q[0] === home)) warn(null, `no COMM. ENTRY/EXIT text for ${home}; every tag was given its station ID`);
+
+    // gate, adjacent line and adjustment fields
+    const gates = texts.map(k => [k.s.match(/LX\s*-?\s*NO\.?\s*(\d+)\s*([A-E]?)(\s*\/\s*[A-Z])?/i), k]).filter(q => q[0]);
+    const gate = (t, nominal) => {
+      let d = texts.map(k => [k.s.match(/^(\d+)\s*m$/i), k]).filter(q => q[0]).map(([m, k]) => [dist(k.mid, t.xy), +m[1]]).sort(by(q => q[0], q => q[1]))[0] || [99, 0];
+      if (d[0] > 16) { warn(t.uid, "no distance text found beside the gate tag"); d = [0, 0]; }
+      if (!gates.length) { warn(t.uid, "no LX-No. text found for the gate tag"); return {gate_id: 0, gate_alpha: 0, gate_dist: d[1]}; }
+      const near = texts.filter(k => /^\d+\.\d{3}$/.test(k.s) && Math.abs(Math.sin(k.rot)) > .7).map(k => {
+        const gap = (nominal ? 1 : -1) * (Math.round(+k.s * 1000) - t.abs_loc); return [Math.abs(gap - d[1]), dist(k.mid, t.xy), gap, k.xy]; })
+        .filter(q => q[0] <= 15).sort(by(q => q[0], q => q[1]))[0];
+      let m;
+      if (near) {
+        if (near[2] !== d[1]) warn(t.uid, `distance text says ${d[1]} m but the crossing location gives ${near[2]} m; used ${near[2]}`);
+        d = [0, near[2]]; m = least(gates, g => dist(g[1].xy, near[3]))[0];
+      } else {
+        warn(t.uid, "crossing location not found; used the distance text");
+        const ahead = gates.filter(g => (g[1].xy[0] > t.xy[0]) === nominal);
+        m = least(ahead.length ? ahead : gates, g => Math.abs(g[1].xy[0] - t.xy[0]))[0];
+      }
+      if (m[3]) warn(t.uid, `gate '${m[1]}${m[2]}${m[3].trim()}' has a double suffix; only '${m[2]}' was coded`);
+      return {gate_id: +m[1], gate_alpha: " ABCDE".indexOf((m[2] || " ").toUpperCase()), gate_dist: d[1]};
+    };
+    const adjacent = t => {
+      const side = Object.values(approach).find(s => s.has(t.tin_nom) || s.has(t.tin_rev)) || new Map();
+      const rank = [...side.keys()].sort((a, b) => side.get(b) - side.get(a)), me = rank.findIndex(n => touches(t, n));
+      const o = rank.filter(n => !touches(t, n)).sort(by(n => Math.abs(rank.indexOf(n) - me), n => rank.indexOf(n)));   // nearest line first
+      if (me > 0 && me < rank.length - 1) warn(t.uid, `TIN ${rank[me - 1]} and TIN ${rank[me + 1]} are equally near; the upper line was written first`);
+      if (!o.length || o.length > 5) warn(t.uid, `${o.length} adjacent lines found`);
+      return Object.fromEntries([0, 1, 2, 3, 4].map(i => ["adj" + (i + 1), o[i] || 0]));
+    };
+    const dims = ents.filter(e => e.type === "DIMENSION");
+    const resets = t => {
+      const [x, y] = t.xy, same = tags.filter(o => o !== t && o.letter !== "A" && Math.abs(o.xy[1] - y) < 4 && touches(o, t.tin_nom));
+      const L = same.filter(o => o.xy[0] < x).sort((a, b) => b.xy[0] - a.xy[0]).slice(0, 3).map(o => o.abs_loc);
+      const R = same.filter(o => o.xy[0] > x).sort((a, b) => a.xy[0] - b.xy[0]).slice(0, 3).map(o => o.abs_loc), drawn = new Set();
+      for (const e of dims) {
+        const p = [[13, 23], [14, 24]].map(([a, b]) => [+e.get(a, 0), +e.get(b, 0)]);
+        if (Math.min(...p.map(q => Math.abs(q[0] - x))) < 2 && Math.min(...p.map(q => Math.abs(q[1] - y))) < 40)
+          for (const m of e.get(1, "").matchAll(/(\d+)\s*m/gi)) drawn.add(+m[1]);
+      }
+      const score = (l, r) => L.filter(v => drawn.has(l - v)).length + R.filter(v => drawn.has(v - r)).length;
+      const one = score(t.abs_loc, t.abs_loc2), two = score(t.abs_loc2, t.abs_loc);
+      if (one === two) warn(t.uid, "drawn distances do not show which side ABS1 belongs to; check reset1/reset2");
+      return one >= two ? {reset1: 1, reset2: 4} : {reset1: 4, reset2: 1};
+    };
+
+    // final fields
+    const def = {...DEFAULTS, ...(cfg.defaults || {})}, rows = [];
+    for (const t of tags) {
+      const nominal = !t.axis || t.axis[0] > 0, a = t.letter;
+      t.direction = t.axis ? (nominal ? "nominal" : "reverse") : null;
+      const f = {version: def.version, uid: t.uid, abs_loc: t.abs_loc, dup: 0, tin_nom: t.tin_nom, tin_rev: t.tin_rev,
+        sec_nom: t.sec_nom, sec_rev: t.sec_rev, comm_nom: 0, comm_rev: 0};
+      if (a === "X") {                     // first exit tag: not required outwards; next one: not required at all
+        const second = tags.some(o => { const dx = t.xy[0] - o.xy[0], dy = t.xy[1] - o.xy[1], along = dx * t.axis[0] + dy * t.axis[1];
+          return o !== t && o.letter === "X" && o.axis[0] * t.axis[0] > 0 && along > 0 && along < 60 && Math.abs(dy * t.axis[0] - dx * t.axis[1]) < 5; });
+        f.comm_nom = +(nominal || second); f.comm_rev = +(!nominal || second);
+      }
+      if ("NSXT".includes(a)) Object.assign(f, {type: 9, stn_nom: t.stn_nom, stn_rev: t.stn_rev, placement: {N: 0, S: nominal ? 1 : 2, X: nominal ? 4 : 5, T: 3}[a]});
+      else if (a === "G") Object.assign(f, {type: 10, placement: 0, lc_dir: +!nominal, ...gate(t, nominal), lc_approach: def.lc_approach, gate_type: def.gate_type, whistle: def.whistle, whistle_type: def.whistle_type});
+      else if (a === "L") Object.assign(f, {type: 11, ...adjacent(t)});
+      else Object.assign(f, {type: 12, abs_loc2: t.abs_loc2, corr_type: def.corr_type, ...resets(t)});
+      Object.assign(f, (cfg.overrides || {})[t.uid] || {});
+      const d = {...f, dup: 1};
+      if (t.direction) { d.abs_loc += nominal ? 4 : -4; if (a === "G") d.gate_dist -= 4; }
+      t.main = f; t.duplicate = d;
+    }
+    for (const t of [...tags].sort(by(t => t.abs_loc, t => t.uid))) for (const kind of ["main", "duplicate"]) {
+      const f = t[kind];
+      rows.push({uid: t.uid, kind, abs_loc: f.abs_loc, ...encode(f), direction: t.direction, signal: t.signal, fields: f});
+    }
+    return {tags: rows, warnings};
+  }
+
+  // ---------- outputs ----------
+  const line = (t, tin, extra = "") => [t.uid, t.abs_loc, t.fields[tin], t.page_x, t.page_y].join("|") + extra;
+  const blank = Array(17).fill("");
+  const tagPos = r => {
+    const part = (tin, code) => r.tags.filter(t => t.kind === "main").map(t => line(t, tin, `|${code}|${t.signal || 0}|${+(t.fields.type === 12)}|${t.fields.abs_loc2 || 0}`));
+    return [...part("tin_rev", 2), ...blank, ...part("tin_nom", 1)].join("\n");
+  };
+  const tagPosDup = r => [...blank, ...r.tags.filter(t => t.kind === "duplicate").sort(by(t => t.abs_loc, t => t.uid)).map(t => line(t, "tin_nom"))].join("\n");
+  const csv = rows => rows.map(r => r.map(v => { v = String(v ?? ""); return /[",\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v; }).join(",")).join("\r\n") + "\r\n";
+  const tagsCsv = r => {
+    const top = ["uid","kind","abs_loc","page_x","page_y","crc","direction","signal"];
+    const names = [...new Set(r.tags.flatMap(t => Object.keys(t.fields)))].filter(n => n !== "uid" && n !== "abs_loc").sort();
+    return csv([[...top, ...names], ...r.tags.map(t => [...top.map(k => t[k]), ...names.map(n => t.fields[n])])]);
+  };
+  function readRep(text) {                 // {kind, tags: Map uid -> [x, y, signal]}
+    const rows = text.split(/\r?\n/).filter(l => l.trim()).map(l => l.trim().split("|"));
+    if (!rows.length || !rows.every(r => r.length >= 5 && /^\d+$/.test(r[0]) && /^[0-9a-f]{1,16}$/i.test(r[3]) && /^[0-9a-f]{1,16}$/i.test(r[4]))) return null;
+    return {kind: rows[0].length > 6 ? "main" : "duplicate", tags: new Map(rows.map(r => [+r[0], [r[3].toLowerCase().padStart(16, "0"), r[4].toLowerCase().padStart(16, "0"), r[6] && r[6] !== "0" ? r[6] : null]]))};
+  }
+  function compare(r, reps) {              // reps: {main, duplicate} from readRep().tags; either may be missing
+    const diffs = []; let same = 0, checked = 0;
+    for (const t of r.tags) {
+      const rep = reps[t.kind]; if (!rep) continue;
+      checked++;
+      const w = rep.get(t.uid), add = (field, drawing, pumped) => diffs.push({uid: t.uid, kind: t.kind, field, drawing, pumped});
+      if (!w) { add("(not pumped)", "", ""); continue; }
+      if (t.kind === "main" && w[2] !== t.signal) add("signal name (not in Page X/Y)", t.signal, w[2]);
+      if (w[0] === t.page_x && w[1] === t.page_y) { same++; continue; }
+      const a = decode(t.page_x, t.page_y), b = decode(w[0], w[1]), n = diffs.length;
+      for (const k of new Set([...Object.keys(a), ...Object.keys(b)])) if (a[k] !== b[k]) add(k, a[k], b[k]);
+      if (n === diffs.length) add("CRC only", t.page_y, w[1]);
+    }
+    const drawn = new Set(r.tags.map(t => t.uid)), rep = reps.main || reps.duplicate;
+    return {same, checked, diffs, missing: rep ? [...rep.keys()].filter(u => !drawn.has(u)).sort((a, b) => a - b) : []};
+  }
+  return {open, solve, encode, decode, tagPos, tagPosDup, tagsCsv, csv, readRep, compare};
+})();
+if (typeof module !== "undefined") module.exports = Kavach;
+
+window.Kavach = Kavach;

@@ -1830,11 +1830,11 @@
   }
 
   /* TD workbook status for the panel */
-  const tagDataInfo = () => ({ added: !!tdData, name: tdData ? tdData.name : '', count: tdData ? tdData.count : 0, dupCount: tdData ? tdData.dupCount : 0 });
+  const tagDataInfo = () => ({ added: !!tdData, name: tdData ? tdData.name : '', count: tdData ? tdData.count : 0, dupCount: tdData ? tdData.dupCount : 0, kv: kvStatus() });
 
   /* a .zip of text files (stored, not compressed) for "Export all" */
   const CRC_T = new Uint32Array(256).map((_, n) => { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; return c >>> 0; });
-  function zipFiles(files) {
+  function zipFiles(files, type) {
     const enc = new TextEncoder(), body = [], dir = [], d = new Date();
     const time = (d.getHours() << 11) | (d.getMinutes() << 5) | (d.getSeconds() >> 1), date = ((d.getFullYear() - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate();
     let off = 0;
@@ -1850,7 +1850,132 @@
     }
     const size = dir.reduce((a, v) => a + v.byteLength, 0), end = new DataView(new ArrayBuffer(22));
     end.setUint32(0, 0x06054b50, true); end.setUint16(8, files.length, true); end.setUint16(10, files.length, true); end.setUint32(12, size, true); end.setUint32(16, off, true);
-    return new Blob([...body, ...dir, end], { type: 'application/zip' });
+    return new Blob([...body, ...dir, end], { type: type || 'application/zip' });
+  }
+
+  /* ------------------------------------------------------------------ KAVACH: page x / page y from the layout
+     kavach.js (the KAVACH tag data tool) reads the same DXF and encodes every tag's Page X / Page Y (Annexure-D
+     fields, CRC-30). It needs the ID of each station named on the drawing: known IDs are filled in, others are
+     entered in KAVACH settings. A TD workbook, when added, still gives the page x / page y; tags it does not list
+     and layouts without a workbook get the calculated ones. */
+  const KV_STORE = 'pumpeddesk-kavach-settings';
+  const KV_KNOWN = { PNKD: 37074, GMC: 37075, 'LSC-104': 37073, BEO: 37151, BDL: 37152, 'BEO-RH1-GAE': 37150 };
+  const kvSet = (() => {
+    const d = { ids: {}, home: {}, fixes: {}, gate_type: 0, whistle: 1, whistle_type: 0 };
+    try { return Object.assign(d, JSON.parse(localStorage.getItem(KV_STORE) || '{}') || {}); } catch (e) { return d; }
+  })();
+  const kvKeep = () => { try { localStorage.setItem(KV_STORE, JSON.stringify(kvSet)); } catch (e) { /* kept for this session */ } };
+  let kv = null;      // { scene, text, doc, sig, cfg, state: 'waiting' | 'ok' | 'error' | 'off', error, result, byUid }
+  const kvSig = doc => [doc.title || '', doc.stations.join(','), doc.labels].join('|');
+  function kvFixes(text) {      // corrections, one per line: tag number, field, value (as in the KAVACH tool)
+    const o = {};
+    String(text || '').split('\n').map(l => l.trim()).filter(Boolean).forEach(l => {
+      const m = l.match(/^R?-?(\d+)[\s,:]+([a-z_0-9]+)[\s,:=]+(\d+)$/i);
+      if (!m) throw new Error('this correction is not understood: "' + l + '" (write it like: 832 gate_alpha 0)');
+      (o[m[1]] = o[m[1]] || {})[m[2].toLowerCase()] = +m[3];
+    });
+    return o;
+  }
+  function kvDoc() {
+    if (kv && !kv.doc && kv.text) { kv.doc = window.Kavach.open(kv.text); kv.sig = kvSig(kv.doc); kv.text = null; }
+    return kv && kv.doc;
+  }
+  function kvRun() {
+    if (!kv) return;
+    try {
+      if (!window.Kavach) { kv.state = 'off'; kv.error = 'the KAVACH engine is not loaded'; return; }
+      const doc = kvDoc(), home = kvSet.home[kv.sig] || doc.home || doc.stations[0] || 'This station';
+      const ids = {};
+      for (const n of new Set([...doc.stations, home])) { const v = kvSet.ids[n] ?? KV_KNOWN[n]; if (Number.isInteger(v)) ids[n] = v; }
+      const overrides = kvFixes(kvSet.fixes[kv.sig]);
+      kv.cfg = { station: home, station_ids: ids, defaults: { gate_type: kvSet.gate_type, whistle: kvSet.whistle, whistle_type: kvSet.whistle_type }, overrides };
+      const result = window.Kavach.solve(doc, kv.cfg);
+      for (const [u, f] of Object.entries(overrides)) {
+        const t = result.tags.find(r => r.uid === +u);
+        if (!t) throw new Error('correction for R-' + u + ': that tag is not on this drawing');
+        for (const k of Object.keys(f)) if (!(k in window.Kavach.decode(t.page_x, t.page_y)) || ['uid', 'type', 'dup'].includes(k)) throw new Error('correction for R-' + u + ': "' + k + '" is not a field you can change on this tag');
+      }
+      kv.result = result; kv.byUid = new Map();
+      for (const r of result.tags) { const e = kv.byUid.get(r.uid) || {}; e[r.kind] = r; kv.byUid.set(r.uid, e); }
+      kv.state = 'ok'; kv.error = '';
+    } catch (e) { kv.state = 'error'; kv.error = e && e.message ? e.message.replace(/\.$/, '') : String(e); kv.result = kv.byUid = null; }
+  }
+  /* after a DXF is read: work the pages out a moment later, so the drawing shows first */
+  function kvStart(scene, text) {
+    const mine = kv = { scene, text, state: 'waiting' };
+    setTimeout(() => { if (kv !== mine) return; kvRun(); bumpApp(); }, 60);
+  }
+  const kvPages = scene => (kv && kv.scene === scene && kv.state === 'ok' ? kv.byUid : null);
+  const kvStatus = () => (kv ? { state: kv.state, error: kv.error || '', tags: kv.result ? kv.result.tags.length / 2 : 0, warnings: kv.result ? kv.result.warnings.length : 0,
+    station: kv.cfg ? kv.cfg.station : '', stationId: kv.cfg ? kv.cfg.station_ids[kv.cfg.station] : null } : null);
+
+  /* KAVACH settings: station IDs, gate defaults, corrections, and what the drawing check found */
+  function openKavachSettings() {
+    if (!kv) return;
+    let doc;
+    try { doc = kvDoc(); } catch (e) { kv.state = 'error'; kv.error = e.message; }
+    const el = (tag, props, ...kids) => { const n = document.createElement(tag); Object.assign(n, props || {}); for (const k of kids) n.append(k); return n; };
+    const dialog = el('dialog', { className: 'dxfpro-report-dialog pd-kavach' });
+    if (document.querySelector('.theme-dark')) dialog.classList.add('dxfpro-report-dark');
+    const close = el('button', { type: 'button', textContent: 'Close' }); close.addEventListener('click', () => dialog.close());
+    const body = el('div', { className: 'pd-kv-body' }), msg = el('p', { className: 'pd-kv-msg' });
+    const field = (label, input) => el('label', { className: 'pd-kv-field' }, el('span', { textContent: label }), input);
+    const stations = doc ? (doc.stations.length ? doc.stations : ['This station']) : [];
+    const home = kv.cfg ? kv.cfg.station : (doc && (kvSet.home[kv.sig] || doc.home)) || stations[0];
+    const homeSel = el('select'); for (const n of stations) homeSel.append(el('option', { value: n, textContent: n, selected: n === home }));
+    const idInputs = stations.map(n => { const v = kvSet.ids[n] ?? KV_KNOWN[n]; return [n, el('input', { type: 'text', inputMode: 'numeric', value: v === undefined ? '' : String(v), placeholder: '1 to 65535' })]; });
+    const pick = (opts, v) => { const s = el('select'); for (const [val, t] of opts) s.append(el('option', { value: String(val), textContent: t, selected: +val === +v })); return s; };
+    const gate = pick([[0, 'Manned'], [1, 'Unmanned']], kvSet.gate_type), whistle = pick([[1, 'Yes'], [0, 'No']], kvSet.whistle), wtype = pick([[0, 'Distance'], [1, 'Time']], kvSet.whistle_type);
+    const fixes = el('textarea', { value: (kv.sig && kvSet.fixes[kv.sig]) || '', placeholder: '832 gate_alpha 0', spellcheck: false, rows: 4 });
+    const warnList = el('ul', { className: 'pd-kv-warns' });
+    const showResult = () => {
+      const st = kvStatus();
+      msg.className = 'pd-kv-msg' + (st.state === 'ok' ? ' ok' : ' bad');
+      msg.textContent = st.state === 'ok' ? `${st.tags} tags worked out (Page X / Page Y for every main and duplicate tag) for ${st.station}, station ID ${st.stationId}. ${st.warnings ? st.warnings + ' things to check on the drawing:' : 'Nothing to check on the drawing.'}`
+        : st.state === 'waiting' ? 'Working out the pages…' : 'Page x / page y could not be worked out: ' + st.error + '.';
+      warnList.replaceChildren(...(kv.result ? kv.result.warnings : []).map(w => el('li', {}, el('b', { textContent: w.uid ? 'R-' + w.uid + ': ' : '' }), w.message)));
+    };
+    if (doc) {
+      body.append(
+        el('section', {}, el('h3', { textContent: 'Station IDs' }), field('This drawing is for', homeSel), ...idInputs.map(([n, i]) => field(n + ' station ID', i)),
+          el('p', { className: 'pd-kv-note', textContent: 'The stations are those named in COMM. ENTRY / EXIT boxes on the drawing. IDs you enter are remembered on this computer.' })),
+        el('section', {}, el('h3', { textContent: 'Gate tags' }), field('Gate type', gate), field('Auto whistling', whistle), field('Whistling type', wtype),
+          el('p', { className: 'pd-kv-note', textContent: 'These are not on the drawing. They apply to every gate tag.' })),
+        el('section', { className: 'pd-kv-wide' }, el('h3', { textContent: 'Corrections' }), fixes,
+          el('p', { className: 'pd-kv-note', textContent: 'One per line: tag number, field, value (field names as in the tag data columns, for example gate_alpha, placement, adj1). A correction replaces what was read from the drawing; the duplicate follows it.' })),
+        el('section', { className: 'pd-kv-wide' }, el('h3', { textContent: 'Result' }), msg, warnList));
+    } else body.append(msg);
+    const save = el('button', { type: 'button', className: 'pd-kv-save', textContent: 'Save and calculate' });
+    save.addEventListener('click', () => {
+      for (const [n, i] of idInputs) {
+        const v = i.value.trim();
+        if (v === '') { delete kvSet.ids[n]; continue; }
+        if (!/^\d+$/.test(v) || +v < 1 || +v > 65535) { msg.className = 'pd-kv-msg bad'; msg.textContent = 'Enter the station ID for ' + n + ' as a number from 1 to 65535.'; i.focus(); return; }
+        kvSet.ids[n] = +v;
+      }
+      kvSet.home[kv.sig] = homeSel.value; kvSet.fixes[kv.sig] = fixes.value.trim();
+      kvSet.gate_type = +gate.value; kvSet.whistle = +whistle.value; kvSet.whistle_type = +wtype.value;
+      kvKeep(); kvRun(); bumpApp(); showResult();
+    });
+    dialog.append(el('header', {}, el('h2', { textContent: 'KAVACH tag data · page x / page y from the layout' }), close), body, el('footer', {}, save));
+    dialog.addEventListener('close', () => dialog.remove(), { once: true });
+    document.body.append(dialog);
+    if (kv.state === 'waiting') kvRun();
+    showResult();
+    dialog.showModal();
+  }
+
+  /* Tag data workbook (.xlsx) for every tag on the drawing, laid out like the TD workbooks */
+  function kavachWorkbook(fileName) {
+    if (!kv) throw new Error('Open a DXF layout first');
+    if (kv.state === 'waiting') kvRun();
+    if (kv.state !== 'ok') throw new Error('Tag data could not be worked out: ' + kv.error + '. Check KAVACH settings');
+    if (!window.PumpedTD) throw new Error('The tag data workbook writer is not loaded');
+    const d = new Date(), dd = String(d.getDate()).padStart(2, '0') + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + d.getFullYear();
+    const home = kv.cfg.station, base = String(fileName || '').replace(/\.[^.]+$/, '');
+    const { blob, counts } = window.PumpedTD.build(kv.result, { stationName: home, code: home, stationId: kv.cfg.station_ids[home], stationIds: kv.cfg.station_ids,
+      drawing: kv.doc.title || base, file: fileName, date: dd, warnings: kv.result.warnings });
+    return { name: 'TD_' + String(home).replace(/[\\/:*?"<>|\s]+/g, '_') + '_' + dd + '.xlsx', blob, counts };
   }
 
   function tagPos(scene, strokes, ids) {
@@ -1897,22 +2022,30 @@
     const up = rows.some(w => w.side > 0), down = rows.some(w => w.side < 0);
     out.direction = up && !down ? 'nominal' : down && !up ? 'reverse' : 'bidirectional';
     out.note = 'nominal = ' + (P.nom > 0 ? 'left to right' : 'right to left') + ' (' + P.legend + ')' + (!up && !down ? ' · no signal found along this trace: written for both directions' : '');
-    /* page x / page y: from the TD workbook when added, else x / y */
-    const off = [], ambiguous = [], diff = [];
+    /* page x / page y: from the TD workbook when added; else (and for tags it does not list) worked out from the
+       layout with the KAVACH rules; else x / y */
+    const K = kvPages(scene), off = [], ambiguous = [], diff = [], calc = [], cDiff = [];
     for (const w of rows) {
-      const uid = tagUid(w.num), t = tdData && tdData.map.get(uid);
-      w.px = t ? t.x : 'x'; w.py = t ? t.y : 'y';
-      if (!t) { (tdData?.ambiguous.has(uid) ? ambiguous : off).push(w.num); continue; }
-      const d = tdDecode(t.x, t.y);
-      if (d && ((w.abs !== '?' && d.abs !== w.abs) || (w.tinN !== '?' && d.tinN !== w.tinN) || (w.tinR !== '?' && d.tinR !== w.tinR))) diff.push(w.num);
+      const uid = tagUid(w.num), t = tdData && tdData.map.get(uid), k = !t && K ? K.get(Number(uid)) : null, c = k && k.main ? { x: k.main.page_x, y: k.main.page_y } : null;
+      const src = t || c;
+      w.px = src ? src.x : 'x'; w.py = src ? src.y : 'y';
+      if (!src) { (tdData?.ambiguous.has(uid) ? ambiguous : off).push(w.num); continue; }
+      if (c) calc.push(w.num);
+      const d = tdDecode(src.x, src.y);
+      if (d && ((w.abs !== '?' && d.abs !== w.abs) || (w.tinN !== '?' && d.tinN !== w.tinN) || (w.tinR !== '?' && d.tinR !== w.tinR))) (c ? cDiff : diff).push(w.num);
     }
     const few = a => a.slice(0, 6).join(', ') + (a.length > 6 ? ' +' + (a.length - 6) : '');
-    if (!tdData) out.note += ' · page x / page y: TD workbook not added, x and y written';
-    else {
+    const kvNote = () => (kv && kv.scene === scene ? (kv.state === 'waiting' ? 'still being worked out from the layout' : kv.state === 'error' ? 'not worked out from the layout (' + kv.error + ')' : '') : '');
+    if (!tdData) {
+      if (calc.length) out.note += ' · page x / page y worked out from the layout (KAVACH rules)';
+      if (off.length) out.note += ' · page x / page y ' + (kvNote() || 'not worked out') + ', x and y written' + (calc.length ? ' for ' + few(off) : '');
+    } else {
+      if (calc.length) out.note += ' · not in the TD workbook, worked out from the layout: ' + few(calc);
       if (off.length) out.note += ' · not in the TD workbook (x and y written): ' + few(off);
       if (ambiguous.length) out.note += ' · conflicting TD workbook pages (x and y written): ' + few(ambiguous);
       if (diff.length) out.note += ' · check: TD workbook ABS / TIN differ from the layout for ' + few(diff);
     }
+    if (cDiff.length) out.note += ' · check: the KAVACH pages carry another ABS / TIN than this trace for ' + few(cDiff);
     const rev = rows.map(w => [w.num, w.abs, w.tinR, w.px, w.py, '2', w.sig, '0', '0'].join('|'));
     const nomL = rows.map(w => [w.num, w.abs, w.tinN, w.px, w.py, '1', w.sig, '0', '0'].join('|'));
     out.lines = up && !down ? nomL : down && !up ? rev : rev.concat([''], nomL);      // reverse lines, a blank line, then nominal lines
@@ -1940,21 +2073,28 @@
       if (far) w.dTin = k > 0 ? far.tinN : far.tinR;
     }
     const dOff = [], dDiff = [], noDir = rows.filter(w => w.dAbs === '?').map(w => w.num);
+    const dCalc = [], dcDiff = [];
     for (const w of rows) {
-      const t = tdData && tdData.dupMap.get(tagUid(w.num));
-      w.dpx = t ? t.x : 'x'; w.dpy = t ? t.y : 'y';
-      if (!t) { dOff.push(w.num); continue; }
-      const dd = tdDecode(t.x, t.y);
-      if (dd && ((w.dAbs !== '?' && dd.abs !== w.dAbs) || (w.dTin !== '?' && dd.tinN !== w.dTin))) dDiff.push(w.num);
+      const t = tdData && tdData.dupMap.get(tagUid(w.num)), k = !t && K ? K.get(Number(tagUid(w.num))) : null, c = k && k.duplicate ? { x: k.duplicate.page_x, y: k.duplicate.page_y } : null;
+      const src = t || c;
+      w.dpx = src ? src.x : 'x'; w.dpy = src ? src.y : 'y';
+      if (!src) { dOff.push(w.num); continue; }
+      if (c) dCalc.push(w.num);
+      const dd = tdDecode(src.x, src.y);
+      if (dd && ((w.dAbs !== '?' && dd.abs !== w.dAbs) || (w.dTin !== '?' && dd.tinN !== w.dTin))) (c ? dcDiff : dDiff).push(w.num);
     }
     out.dupLines = rows.map(w => [w.num, w.dAbs, w.dTin, w.dpx, w.dpy].join('|'));
     out.dupNote = 'duplicate uses ABS1 when shown, the same ABS for tags in a square box, or tag ABS ' + String.fromCharCode(177) + ' 4 m the way the tag points';
     if (noDir.length) out.dupNote += ' · tag direction not found (? written): ' + few(noDir);
-    if (!tdData) out.dupNote += ' · page x / page y: TD workbook not added, x and y written';
-    else {
+    if (!tdData) {
+      if (dCalc.length) out.dupNote += ' · page x / page y worked out from the layout (KAVACH rules)';
+      if (dOff.length) out.dupNote += ' · page x / page y ' + (kvNote() || 'not worked out') + ', x and y written' + (dCalc.length ? ' for ' + few(dOff) : '');
+    } else {
+      if (dCalc.length) out.dupNote += ' · no duplicate row in the TD workbook, worked out from the layout: ' + few(dCalc);
       if (dOff.length) out.dupNote += ' · no duplicate row in the TD workbook (x and y written): ' + few(dOff);
       if (dDiff.length) out.dupNote += ' · check: TD workbook duplicate ABS / TIN differ from the layout for ' + few(dDiff);
     }
+    if (dcDiff.length) out.dupNote += ' · check: the KAVACH duplicate pages carry another ABS / TIN than this trace for ' + few(dcDiff);
     } catch (e) {      // TagPos.rep still exports; the duplicates are written with ?
       console.warn(e);
       out.dupLines = rows.map(w => [w.num, '?', w.tinN, 'x', 'y'].join('|'));
@@ -2105,7 +2245,7 @@
 
   window.RouteDeskDxf = {
     readFile,
-    parseFile(TR, text) { try { return buildScene(parse(TR, text), text); } catch (e) { if (e && /^No drawable/.test(e.message)) throw e; throw new Error('Could not read this DXF: ' + (e && e.message ? e.message : e)); } },
+    parseFile(TR, text) { try { const out = buildScene(parse(TR, text), text); kvStart(out.scene, text); return out; } catch (e) { if (e && /^No drawable/.test(e.message)) throw e; throw new Error('Could not read this DXF: ' + (e && e.message ? e.message : e)); } },
     traceScene,
     tagPos,      // TagPos.rep lines for a marked trace
     openReportPreview,
@@ -2121,6 +2261,7 @@
     saveProject,
     readProject,
     autosave,
+    kavach: { status: () => kvStatus(), settings: openKavachSettings, workbook: kavachWorkbook },
     restoreProjectWorkbook: project => { tdRequest++; tdData = project?.data ?? null; tdFile = project?.workbook ?? null; },
     tolerance: () => currentTolerance,
     focusTag: id => !!(activeView && activeView.focusTag(id)),
