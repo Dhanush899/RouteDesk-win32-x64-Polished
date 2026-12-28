@@ -1978,6 +1978,47 @@
     return { name: 'TD_' + String(home).replace(/[\\/:*?"<>|\s]+/g, '_') + '_' + dd + '.xlsx', blob, counts };
   }
 
+  /* Tags along a trace (DXF). A tag is on the trace when its symbol (the N / S / X triangle or the box drawn on the
+     track) is within two text heights (about 3 units) of the trace, or within about 7 units and on the same TIN band
+     as the trace there: signal and shunt tags are drawn beside the track. Only where the bands cannot tell does the
+     R-number label decide, as before. The R-number label alone used to decide, and labels drawn further than about
+     4.5 units from the track (R-825, R-764, R-349 to R-364 ...) were never picked up. Returns ids in trace order. */
+  function pickTags(tags, strokes, bounds) {
+    const scene = Filt.scene;
+    if (!scene || !Array.isArray(tags) || !tags.length || !scene.tags || scene.tags.indexOf(tags[0]) < 0) return null;
+    const P = tpPrepare(scene), s = P.s || 1;
+    const span = bounds ? Math.max(bounds.maxX - bounds.minX, bounds.maxY - bounds.minY) : 0;
+    const tinAt = (x, y) => { const b = P.bandAt(x, y, 0.4 * s); return b && b.tin ? b.tin : null; };
+    const near = (x, y) => {      // the nearest point of the trace: distance, progress along its stroke, the point
+      let best = { d: Infinity, progress: Infinity, q: null };
+      for (const st of strokes || []) {
+        const p = (st && st.points) || []; let acc = 0;
+        for (let i = 1; i < p.length; i++) {
+          const ax = p[i - 1][0], ay = p[i - 1][1], vx = p[i][0] - ax, vy = p[i][1] - ay, L2 = vx * vx + vy * vy, L = Math.sqrt(L2);
+          const u = L2 ? Math.max(0, Math.min(1, ((x - ax) * vx + (y - ay) * vy) / L2)) : 0, qx = ax + vx * u, qy = ay + vy * u, d = Math.hypot(x - qx, y - qy);
+          if (d < best.d) best = { d, progress: acc + L * u, q: [qx, qy] };
+          acc += L;
+        }
+        if (p.length === 1) { const d = Math.hypot(x - p[0][0], y - p[0][1]); if (d < best.d) best = { d, progress: 0, q: p[0] }; }
+      }
+      return best;
+    };
+    const out = [];
+    for (const u of tags) {
+      const lim = !u.size ? Math.max(1, Math.min(8, span * .0015)) : Math.max(u.size * 3, span * .0008);
+      if (u.lx === undefined) { const n = near(u.x, u.y); if (n.d <= lim) out.push({ id: u.id, progress: n.progress, distance: n.d }); continue; }
+      const n = near(u.lx, u.ly);
+      if (!n.q) continue;
+      let on = n.d <= 2 * s;
+      if (!on && n.d <= 4.7 * s) {
+        const a = tinAt(u.lx, u.ly), b = tinAt(n.q[0], n.q[1]);
+        on = a && b ? a === b : near(u.x, u.y).d <= lim;
+      }
+      if (on) out.push({ id: u.id, progress: n.progress, distance: n.d });
+    }
+    return out.sort((a, b) => a.progress - b.progress || a.distance - b.distance).map(o => o.id).filter((v, i, a) => a.indexOf(v) === i);
+  }
+
   function tagPos(scene, strokes, ids) {
     const out = { lines: [], direction: '', note: '' };
     if (!scene || !scene.tags || !Array.isArray(ids) || !ids.length) return out;
@@ -2248,6 +2289,7 @@
     parseFile(TR, text) { try { const out = buildScene(parse(TR, text), text); kvStart(out.scene, text); return out; } catch (e) { if (e && /^No drawable/.test(e.message)) throw e; throw new Error('Could not read this DXF: ' + (e && e.message ? e.message : e)); } },
     traceScene,
     tagPos,      // TagPos.rep lines for a marked trace
+    pickTags,    // the tags along a trace (DXF)
     openReportPreview,
     tagData: tagDataInfo,   // is a TD workbook added (page x / page y)
     zipFiles,    // [{ name, text }] -> .zip Blob (Export all)
