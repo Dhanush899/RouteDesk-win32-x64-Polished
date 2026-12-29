@@ -1,4 +1,4 @@
-// Pumped Desk updates: new app code from GitHub without a new zip.
+// Pump Data updates: new app code from GitHub without a new zip.
 //
 // The app follows one branch of its GitHub repository (resources/app/update.json). It asks GitHub for the latest
 // commit of that branch, downloads only the files under resources/app/dist that differ from the files it already has,
@@ -81,7 +81,7 @@ module.exports = function createUpdater({ app, appRoot }) {
   // "has the branch moved since this ETag?" answered 304 does not count, so a check that finds nothing new costs
   // nothing; the file list is only asked for when there is a new commit.
   async function get(url, json, etag) {
-    const headers = { 'User-Agent': 'PumpedDesk-updater', Accept: json ? 'application/vnd.github+json' : '*/*' };
+    const headers = { 'User-Agent': 'PumpData-updater', Accept: json ? 'application/vnd.github+json' : '*/*' };
     if (etag) headers['If-None-Match'] = etag;
     try { const t = fs.readFileSync(path.join(app.getPath('userData'), 'update-token.txt'), 'utf8').trim(); if (t) headers.Authorization = 'Bearer ' + t; } catch (e) { /* public repository */ }
     const ctl = new AbortController(), stop = setTimeout(() => ctl.abort(), 30000);

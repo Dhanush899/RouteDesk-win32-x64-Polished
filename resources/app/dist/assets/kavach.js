@@ -1,6 +1,6 @@
-/* KAVACH tag data tool, calculation part (from KAVACH_Tag_Tool_1.html, unchanged): reads the RFID layout DXF and
-   encodes every tag's Page X / Page Y (Annexure-D fields, CRC-30/CDMA). Pumped Desk uses it for page x / page y
-   when no TD workbook is added, and for the Tag data (.xlsx) export. */
+/* KAVACH tag data tool, calculation part (from the newer KAVACH_Tag_Tool_1.html, unchanged): reads the RFID layout DXF
+   and encodes every tag's Page X / Page Y (Annexure-D fields, CRC-30/CDMA). Pump Data uses it for page x / page y when
+   no TD workbook is added, to check an added TD workbook (TD errors), and for the TD workbook (.xlsx) export. */
 /* KAVACH RFID layout (DXF text) -> Page X / Page Y. Same rules as kavach_layout.py. No dependencies. */
 const Kavach = (() => {
   // ---------- tag encoder (Annexure-D) ----------
@@ -218,6 +218,8 @@ const Kavach = (() => {
   const least = (list, f) => list.reduce((m, x) => { const v = f(x); return !m || v < m[0] ? [v, x] : m; }, null)?.[1];
   const COMM = /^(.+?)\s+COMM\.?\s+(?:ENTRY|EXIT)$/;
 
+  const stationName = s => s.replace(/\s+/g, " ").replace(/\s*\(\s*/g, " (").trim();   // "LSC-10(X)" and "LSC-10 (X)" are one station
+
   function readTexts(ents) {
     return ents.filter(e => e.type === "TEXT" || e.type === "MTEXT").map(e => {
       const m = e.type === "MTEXT";
@@ -231,11 +233,18 @@ const Kavach = (() => {
   function open(buf) {
     const ents = readDxf(typeof buf === "string" ? buf : decodeBytes(buf)), texts = readTexts(ents);
     const seen = new Map();
-    for (const t of texts) { const m = t.s.match(COMM); if (m) { const n = m[1].trim(); seen.set(n, [...(seen.get(n) || []), t.xy[0]]); } }
+    for (const t of texts) { const m = t.s.match(COMM); if (m) { const n = stationName(m[1]); seen.set(n, [...(seen.get(n) || []), t.xy[0]]); } }
     const xs = texts.filter(t => /^R\s*-\s*\d+$/.test(t.s)).map(t => t.xy[0]), mid = xs.reduce((a, b) => a + b, 0) / (xs.length || 1);
     const home = [...seen].find(([, x]) => x.some(v => v < mid) && x.some(v => v >= mid));
-    const title = [...new Set(texts.flatMap(t => t.s.match(/\b[A-Z0-9]+_TTL_\S+/g) || []))].join(", ") || null;
-    return {ents, texts, title, stations: [...seen.keys()].sort(), home: home ? home[0] : [...seen.keys()][0] ?? null, labels: xs.length};
+    const title = [...new Set(texts.flatMap(t => t.s.match(/\b[A-Z0-9]+_TTL_\S+/g) || t.s.match(/^\S+\/TTL\/.+$/) || []))].join(", ") || null;
+    const ids = {};                         // "ID-nnnnn" written under a COMM. ENTRY/EXIT text
+    for (const t of texts) {
+      const m = t.s.match(/^ID\s*-\s*(\d{4,5})$/); if (!m) continue;
+      const c = least(texts.filter(k => COMM.test(k.s) && k.xy[1] > t.xy[1] && k.xy[1] - t.xy[1] < 8), k => dist(k.mid, t.mid));
+      if (c && dist(c.mid, t.mid) < 25) { const n = stationName(c.s.match(COMM)[1]); (ids[n] = ids[n] || new Set()).add(+m[1]); }
+    }
+    for (const n in ids) if (ids[n].size === 1) ids[n] = [...ids[n]][0]; else delete ids[n];
+    return {ents, texts, title, ids, stations: [...seen.keys()].sort(), home: home ? home[0] : [...seen.keys()][0] ?? null, labels: xs.length};
   }
 
   function solve(doc, cfg) {
@@ -319,6 +328,11 @@ const Kavach = (() => {
     });
     const sym = assign(p1, 16), km = assign(p2, 7), tags = [], seen = new Set();
     const drawn = new Set(labels.filter((_, i) => sym.has(i)).map(q => q[0]));
+    const abs = texts.map(k => {             // "Abs1:" and its number can be two separate texts
+      if (!/^ABS\s*-?\s*[12]\s*[:=]\s*-?$/i.test(k.s)) return k;
+      const n = least(kms.filter(([, q]) => Math.abs(q.xy[1] - k.xy[1]) < 1.6 && q.xy[0] > k.xy[0] && q.xy[0] - k.xy[0] < 14), ([, q]) => dist(q.xy, k.xy));
+      return n ? {...k, s: k.s + n[1].s} : k;
+    });
     labels.forEach(([uid, t], i) => {
       if (!sym.has(i) && drawn.has(uid)) return;               // the ID is only listed in a table here
       if (seen.has(uid)) return warn(uid, "tag ID appears more than once on the drawing");
@@ -328,7 +342,7 @@ const Kavach = (() => {
       if (s.letter === "A") {
         for (const n of [1, 2]) {
           const near = [];
-          for (const k of texts) for (const m of k.s.matchAll(new RegExp(`ABS\\s*-?\\s*${n}\\s*[:=]\\s*-?\\s*(\\d+\\.\\d{3})`, "gi"))) near.push([dist(k.mid, t.mid), m[1]]);
+          for (const k of abs) for (const m of k.s.matchAll(new RegExp(`ABS\\s*-?\\s*${n}\\s*[:=]\\s*-?\\s*(\\d+\\.\\d{3})`, "gi"))) near.push([dist(k.mid, t.mid), m[1]]);
           const b = near.sort(by(q => q[0]))[0];
           if (b && b[0] < 14) tag[n === 1 ? "abs_loc" : "abs_loc2"] = Math.round(+b[1] * 1000);
         }
@@ -371,8 +385,9 @@ const Kavach = (() => {
 
     // station IDs and section types
     const ids = cfg.station_ids, home = cfg.station;
-    const comm = texts.map(t => [t.s.match(COMM), t.xy[0]]).filter(q => q[0]).map(([m, x]) => [m[1].trim(), x]);
+    const comm = texts.map(t => [t.s.match(COMM), t.xy[0]]).filter(q => q[0]).map(([m, x]) => [stationName(m[1]), x]);
     for (const n of new Set([...comm.map(q => q[0]), home])) if (!Number.isInteger(ids[n])) throw new Error(`Enter the station ID for ${n}.`);
+    for (const n in doc.ids || {}) if (ids[n] !== undefined && ids[n] !== doc.ids[n]) warn(null, `${n}: the drawing says station ID ${doc.ids[n]} but ${ids[n]} was entered; used ${ids[n]}`);
     const centre = tags.reduce((s, t) => s + t.xy[0], 0) / tags.length;
     const red = polylines.filter(([p, isRed]) => isRed && p.length === 4 && Math.abs(area2(p)) / 2 > 100).map(q => q[0]);
     for (const t of tags) Object.assign(t, {stn_nom: ids[home], stn_rev: ids[home], sec_nom: 0, sec_rev: 0, comm_point: t.letter === "S" && red.some(g => inside(t.xy, g))});
@@ -385,23 +400,48 @@ const Kavach = (() => {
       const nx = (nom.length ? nom : rev)[0], rx = (rev.length ? rev : nom)[0], [R, L] = left ? [inn, out] : [out, inn];
       for (const t of line) { t[key + "_nom"] = t.xy[0] >= nx ? R : L; t[key + "_rev"] = t.xy[0] <= rx ? L : R; }
     };
-    for (const tin of auto) {
-      const line = tags.filter(t => touches(t, tin)), a = line.filter(isAuto).map(t => t.xy[0]);
-      const left = a.reduce((s, v) => s + v, 0) / a.length < centre;
-      const pts = fills.filter(q => q[1] === tin).flatMap(q => q[0]), end = (left ? Math.min : Math.max)(...pts.map(p => p[0]));
-      const ys = pts.filter(p => Math.abs(p[0] - end) < 1).map(p => p[1]);
-      approach[left ? "left" : "right"].set(tin, ys.reduce((a, b) => a + b, 0) / ys.length);   // height at the drawing's edge
-      const other = comm.filter(([n, x]) => n !== home && (x < centre) === left).map(q => q[0]);
-      split(line, line.filter(t => t.comm_point), left, "stn", ids[home], other.length ? ids[other[0]] : ids[home], tin, "COMM. ENTRY/EXIT box");
+    const bordered = tags.filter(t => t.comm_point).flatMap(t => [t.tin_nom, t.tin_rev]).filter(n => n);
+    for (const tin of [...new Set([...auto, ...bordered])].sort((a, b) => a - b)) {
+      const line = tags.filter(t => touches(t, tin)), isA = auto.includes(tin), out = isA ? 2 : 1;      // autoblock, else absolute block
+      const points = line.filter(t => t.comm_point), at = points.length ? points : line.filter(isAuto);
+      const mean = at.reduce((s, t) => s + t.xy[0], 0) / at.length;
+      const both = points.some(t => t.xy[0] < centre) && points.some(t => t.xy[0] >= centre);
+      const sides = both ? [true, false] : [mean < centre];
+      const pts = fills.filter(q => q[1] === tin).flatMap(q => q[0]);
+      for (const left of sides) {
+        const end = (left ? Math.min : Math.max)(...pts.map(p => p[0])), ys = pts.filter(p => Math.abs(p[0] - end) < 1).map(p => p[1]);
+        approach[left ? "left" : "right"].set(tin, ys.reduce((a, b) => a + b, 0) / ys.length);   // height at the drawing's edge
+      }
+      const neighbour = left => { const o = comm.find(([n, x]) => n !== home && (x < centre) === left); return o ? ids[o[0]] : ids[home]; };
+      // each side has its own border; a mid-section station has both on the same line
+      for (const left of sides) split(both ? line.filter(t => (t.xy[0] < centre) === left) : line, both ? points.filter(t => (t.xy[0] < centre) === left) : points,
+        left, "stn", ids[home], neighbour(left), tin, "COMM. ENTRY/EXIT box");
       const away = t => t.stn_nom !== ids[home] && t.stn_rev !== ids[home];
       const sig = line.filter(t => (t.signal || "A")[0] === "S");
       // outermost signal of a station in each direction; a neighbour's signals never bound this station
       const ends = (g, l) => [g.filter(t => t.axis[0] > 0), g.filter(t => t.axis[0] < 0)].filter(q => q.length).map(q => least(q, t => l ? t.xy[0] : -t.xy[0]));
-      split(line, ends(sig.filter(t => !away(t)), left), left, "sec", 0, 2, tin, "station signal");
-      const theirs = ends(sig.filter(away), !left);
-      if (theirs.length) split(line.filter(away), theirs, !left, "sec", 0, 2, tin, "station signal");
+      const ours = sig.filter(t => !away(t));
+      if (!ours.length || both) {            // no station on this line here: block section throughout
+        for (const t of line) t.sec_nom = t.sec_rev = out;
+        if (ours.length) warn(null, `TIN ${tin}: station signals lie between two borders; section type set to ${out} for the whole line, check it`);
+        else if (!both) warn(null, `TIN ${tin}: no station signal found; section type set to ${out}, check it`);
+      } else split(line, ends(ours, sides[0]), sides[0], "sec", 0, out, tin, "station signal");
+      for (const left of sides) {
+        const mine = t => away(t) && (!both || (t.xy[0] < centre) === left), theirs = ends(sig.filter(mine), !left);
+        if (theirs.length) split(line.filter(mine), theirs, !left, "sec", 0, out, tin, "station signal");
+      }
+      if (!isA && points.length) warn(null, `TIN ${tin}: no automatic signals (Annn) on this line; coded as absolute block (1)`);
     }
     if (!comm.some(q => q[0] === home)) warn(null, `no COMM. ENTRY/EXIT text for ${home}; every tag was given its station ID`);
+
+    // tags beyond a border signal belong to the neighbour, except the normal tag approaching that signal
+    for (const t of tags) t.own = true;
+    for (const tin of new Set(bordered)) {
+      const line = tags.filter(t => touches(t, tin)), xs = line.filter(t => t.comm_point), at = xs.map(t => t.xy[0]);
+      const min = Math.min(...at), max = Math.max(...at), lo = at.some(x => x < centre) ? min : -Infinity, hi = at.some(x => x >= centre) ? max : Infinity;
+      const approachTags = xs.map(b => least(line.filter(t => t.letter === "N" && t.axis[0] * b.axis[0] > 0 && (b.xy[0] - t.xy[0]) * b.axis[0] > 0), t => Math.abs(t.xy[0] - b.xy[0])));
+      for (const t of line) if ((t.xy[0] < lo - .01 || t.xy[0] > hi + .01) && !approachTags.includes(t)) t.own = false;
+    }
 
     // gate, adjacent line and adjustment fields
     const gates = texts.map(k => [k.s.match(/LX\s*-?\s*NO\.?\s*(\d+)\s*([A-E]?)(\s*\/\s*[A-Z])?/i), k]).filter(q => q[0]);
@@ -419,13 +459,18 @@ const Kavach = (() => {
       } else {
         warn(t.uid, "crossing location not found; used the distance text");
         const ahead = gates.filter(g => (g[1].xy[0] > t.xy[0]) === nominal);
-        m = least(ahead.length ? ahead : gates, g => Math.abs(g[1].xy[0] - t.xy[0]))[0];
+        if (!ahead.length) {
+          const own = ((cfg.overrides || {})[t.uid] || {}).gate_id;
+          if (own === undefined) { warn(t.uid, "its gate is not on this drawing; tag left out. Enter gate_id for it as a correction to include it"); return null; }
+          return {gate_id: own, gate_alpha: 0, gate_dist: d[1]};
+        }
+        m = least(ahead, g => Math.abs(g[1].xy[0] - t.xy[0]))[0];
       }
       if (m[3]) warn(t.uid, `gate '${m[1]}${m[2]}${m[3].trim()}' has a double suffix; only '${m[2]}' was coded`);
       return {gate_id: +m[1], gate_alpha: " ABCDE".indexOf((m[2] || " ").toUpperCase()), gate_dist: d[1]};
     };
     const adjacent = t => {
-      const side = Object.values(approach).find(s => s.has(t.tin_nom) || s.has(t.tin_rev)) || new Map();
+      const side = (t.xy[0] < centre ? [approach.left, approach.right] : [approach.right, approach.left]).find(s => s.has(t.tin_nom) || s.has(t.tin_rev)) || new Map();
       const rank = [...side.keys()].sort((a, b) => side.get(b) - side.get(a)), me = rank.findIndex(n => touches(t, n));
       const o = rank.filter(n => !touches(t, n)).sort(by(n => Math.abs(rank.indexOf(n) - me), n => rank.indexOf(n)));   // nearest line first
       if (me > 0 && me < rank.length - 1) warn(t.uid, `TIN ${rank[me - 1]} and TIN ${rank[me + 1]} are equally near; the upper line was written first`);
@@ -461,7 +506,10 @@ const Kavach = (() => {
         f.comm_nom = +(nominal || second); f.comm_rev = +(!nominal || second);
       }
       if ("NSXT".includes(a)) Object.assign(f, {type: 9, stn_nom: t.stn_nom, stn_rev: t.stn_rev, placement: {N: 0, S: nominal ? 1 : 2, X: nominal ? 4 : 5, T: 3}[a]});
-      else if (a === "G") Object.assign(f, {type: 10, placement: 0, lc_dir: +!nominal, ...gate(t, nominal), lc_approach: def.lc_approach, gate_type: def.gate_type, whistle: def.whistle, whistle_type: def.whistle_type});
+      else if (a === "G") {
+        const g = gate(t, nominal); if (!g) { t.skip = true; continue; }
+        Object.assign(f, {type: 10, placement: 0, lc_dir: +!nominal, ...g, lc_approach: def.lc_approach, gate_type: def.gate_type, whistle: def.whistle, whistle_type: def.whistle_type});
+      }
       else if (a === "L") Object.assign(f, {type: 11, ...adjacent(t)});
       else Object.assign(f, {type: 12, abs_loc2: t.abs_loc2, corr_type: def.corr_type, ...resets(t)});
       Object.assign(f, (cfg.overrides || {})[t.uid] || {});
@@ -469,9 +517,9 @@ const Kavach = (() => {
       if (t.direction) { d.abs_loc += nominal ? 4 : -4; if (a === "G") d.gate_dist -= 4; }
       t.main = f; t.duplicate = d;
     }
-    for (const t of [...tags].sort(by(t => t.abs_loc, t => t.uid))) for (const kind of ["main", "duplicate"]) {
+    for (const t of tags.filter(t => !t.skip).sort(by(t => t.abs_loc, t => t.uid))) for (const kind of ["main", "duplicate"]) {
       const f = t[kind];
-      rows.push({uid: t.uid, kind, abs_loc: f.abs_loc, ...encode(f), direction: t.direction, signal: t.signal, fields: f});
+      rows.push({uid: t.uid, kind, abs_loc: f.abs_loc, ...encode(f), direction: t.direction, signal: t.signal, own: t.own, fields: f});
     }
     return {tags: rows, warnings};
   }
@@ -496,23 +544,119 @@ const Kavach = (() => {
     return {kind: rows[0].length > 6 ? "main" : "duplicate", tags: new Map(rows.map(r => [+r[0], [r[3].toLowerCase().padStart(16, "0"), r[4].toLowerCase().padStart(16, "0"), r[6] && r[6] !== "0" ? r[6] : null]]))};
   }
   function compare(r, reps) {              // reps: {main, duplicate} from readRep().tags; either may be missing
-    const diffs = []; let same = 0, checked = 0;
+    const diffs = [], extra = []; let same = 0, checked = 0;
     for (const t of r.tags) {
       const rep = reps[t.kind]; if (!rep) continue;
       checked++;
       const w = rep.get(t.uid), add = (field, drawing, pumped) => diffs.push({uid: t.uid, kind: t.kind, field, drawing, pumped});
-      if (!w) { add("(not pumped)", "", ""); continue; }
-      if (t.kind === "main" && w[2] !== t.signal) add("signal name (not in Page X/Y)", t.signal, w[2]);
+      if (!w) { checked--; if (t.kind === "main") extra.push(t.uid); continue; }
+      if (t.kind === "main" && w[2] !== undefined && w[2] !== t.signal) add("signal name (not in Page X/Y)", t.signal, w[2]);
       if (w[0] === t.page_x && w[1] === t.page_y) { same++; continue; }
       const a = decode(t.page_x, t.page_y), b = decode(w[0], w[1]), n = diffs.length;
       for (const k of new Set([...Object.keys(a), ...Object.keys(b)])) if (a[k] !== b[k]) add(k, a[k], b[k]);
       if (n === diffs.length) add("CRC only", t.page_y, w[1]);
     }
     const drawn = new Set(r.tags.map(t => t.uid)), rep = reps.main || reps.duplicate;
-    return {same, checked, diffs, missing: rep ? [...rep.keys()].filter(u => !drawn.has(u)).sort((a, b) => a - b) : []};
+    return {same, checked, diffs, extra, missing: rep ? [...rep.keys()].filter(u => !drawn.has(u)).sort((a, b) => a - b) : []};
   }
-  return {open, solve, encode, decode, tagPos, tagPosDup, tagsCsv, csv, readRep, compare};
+
+  // ---------- tag data workbook (.xlsx), same sheets and columns as the issued tag data ----------
+  const SHEETS = {
+    GEN_TAGINFO: "type version uid abs_loc placement dup comm_nom tin_nom stn_nom sec_nom comm_rev tin_rev stn_rev sec_rev".split(" "),
+    AL_TAGINFO: "type version uid abs_loc tin_nom tin_rev adj1 adj2 adj3 adj4 adj5 dup".split(" "),
+    JN_TAGINFO: "type version uid dup abs_loc reset1 abs_loc2 reset2 corr_type comm_nom tin_nom sec_nom comm_rev tin_rev sec_rev".split(" "),
+    LG_TAGINFO: "type version uid abs_loc placement lc_approach lc_dir gate_id gate_alpha gate_type gate_dist whistle whistle_type dup comm_nom tin_nom sec_nom comm_rev tin_rev sec_rev".split(" ")};
+  const SHEET_OF = {9: "GEN_TAGINFO", 10: "LG_TAGINFO", 11: "AL_TAGINFO", 12: "JN_TAGINFO"};
+  const HEADS = {"GEN_TAGINFO": [["Normal Tags", null, null, null, null, null, "Nominal Dir", null, null, null, "Reverse", null, null, null, null, "Generated Data", null, null], ["Type of Tag", "Version", "TCAS UID", "Abs location meters", "Inline - 0 s/g in nominal - 1 s/g in reverse - 2 Turnout - 3 Exit in nominal - 4 Exit in reverse - 5 Adjustment - 6 junction - 7 Tag Placement", "0-Main tag 1-Dup tag", "com required 0-required 1-not required", "Tin", "Station Id", "SECTION 0-station 1-absolute 2-autoblock 3-virtual block", "com required 0-required 1-not required", "Tin", "Station Id", "SECTION 0-station 1-absolute 2-autoblock 3-virtual block", null, "Page#X", "Page#Y", "CRC"]], "AL_TAGINFO": [["Adjacent-Line Tags", null, null, null, null, null, null, null, null, null, null, null, null, "Generated Data", null, null], ["Type of Tag", "Version", "Tag ID", "Abs location In meters", "Tin in Nominal", "Tin in Reverse", "Adjacent Line-1 TIN", "Adjacent Line-2 TIN", "Adjacent Line-3 TIN", "Adjacent Line-4 TIN", "Adjacent Line-5 TIN", "Tag Duplication", null, "Page#X", "Page#Y", "CRC"]], "JN_TAGINFO": [["Adjustment/Junction", null, null, null, null, null, null, null, null, "Nominal Dir", null, null, "Reverse", null, null, null, "Generated Data", null, null], ["Type of Tag", "Version", "TCAS UID", "0-Main tag 1-Dup tag", "Abs location meters1", "ABS Reset-1", "Abs location meters2", "ABS Reset-2", "Location_correction_type", "com required 0-required 1-not required", "Tin1", "SECTION 0-station 1-absolute 2-autoblock 3-virtual block", "com required 0-required 1-not required", "Tin2", "SECTION 0-station 1-absolute 2-autoblock 3-virtual block", null, "Page#X", "Page#Y", "CRC"]], "LG_TAGINFO": [["Gate Tags", null, null, null, null, null, null, null, null, null, null, null, null, null, "Nominal Dir", null, null, "Reverse", null, null, null, "Generated Data", null, null], ["Type of Tag", "Version", "Tag ID", "Abs location In meters", "Tag Placement", "lc gate approch tag in direction of applicability", "Applicable Direction 0-nominal 1-reverse", "GateIdNumber", "GateId Alpha", "Gate Type 0-Man 1-UML", "DistIn Meters", "Auto Wisil 0-NO 1-YES", "Type of Auto Wisil", "Tag type", "com required 0-required 1-not required", "Tin in Nominal", "Section in Nominal", "com required 0-required 1-not required", "Tin in Reverse", "Section in Reverse", null, "Page#X", "Page#Y", "CRC"]]};
+  const shortCrc = c => c.replace(/^0+(?=.)/, "");      // the issued tag data has no leading zeros in the CRC column
+
+  async function pipe(bytes, stream) { return new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(stream)).arrayBuffer()); }
+  async function unzip(buf) {
+    const b = new Uint8Array(buf), v = new DataView(b.buffer, b.byteOffset, b.length), files = {}; let e = b.length - 22;
+    while (e >= 0 && v.getUint32(e, true) !== 0x06054b50) e--;
+    if (e < 0) return null;
+    for (let n = v.getUint16(e + 10, true), p = v.getUint32(e + 16, true); n--;) {
+      const how = v.getUint16(p + 10, true), size = v.getUint32(p + 20, true), nl = v.getUint16(p + 28, true), at = v.getUint32(p + 42, true);
+      const name = new TextDecoder().decode(b.subarray(p + 46, p + 46 + nl)), from = at + 30 + v.getUint16(at + 26, true) + v.getUint16(at + 28, true), raw = b.subarray(from, from + size);
+      files[name] = async () => new TextDecoder().decode(how ? await pipe(raw, new DecompressionStream("deflate-raw")) : raw);
+      p += 46 + nl + v.getUint16(p + 30, true) + v.getUint16(p + 32, true);
+    }
+    return files;
+  }
+  const unxml = t => t.replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCodePoint(parseInt(h, 16))).replace(/&#(\d+);/g, (_, d) => String.fromCodePoint(+d)).replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, "&");
+  const attr = (t, n) => { const m = t.match(new RegExp(`(?:^|\\s)${n}="([^"]*)"`)); return m ? unxml(m[1]) : null; };
+  const runs = x => [...x.replace(/<rPh[\s\S]*?<\/rPh>/g, "").matchAll(/<t(?:\s[^>]*)?>([\s\S]*?)<\/t>/g)].map(m => unxml(m[1])).join("");
+
+  // issued tag data -> {main, duplicate: Map uid -> [x, y, undefined, crc], order, problems}; null if it is not such a workbook
+  async function readBook(buf) {
+    const z = await unzip(buf); if (!z || !z["xl/workbook.xml"]) return null;
+    const rel = {}; for (const m of (await z["xl/_rels/workbook.xml.rels"]()).matchAll(/<Relationship\s([^>]*)>/g)) rel[attr(m[1], "Id")] = attr(m[1], "Target");
+    const shared = z["xl/sharedStrings.xml"] ? [...(await z["xl/sharedStrings.xml"]()).matchAll(/<si>([\s\S]*?)<\/si>|<si\/>/g)].map(m => runs(m[1] || "")) : [];
+    const out = {main: new Map(), duplicate: new Map(), order: [], problems: []}; let found = 0;
+    for (const m of (await z["xl/workbook.xml"]()).matchAll(/<sheet\s([^>]*)>/g)) {
+      const name = attr(m[1], "name"), cols = SHEETS[name]; if (!cols) continue;
+      found++;
+      const path = rel[attr(m[1], "r:id")], xml = await z[path[0] === "/" ? path.slice(1) : "xl/" + path]();
+      for (const row of xml.matchAll(/<row\s([^>]*)>([\s\S]*?)<\/row>/g)) {
+        if (+attr(row[1], "r") < 3) continue;
+        const c = [];
+        for (const q of row[2].matchAll(/<c\s([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g)) {
+          let k = 0; for (const ch of attr(q[1], "r").replace(/\d/g, "")) k = k * 26 + ch.charCodeAt(0) - 64;
+          const val = (q[2] || "").match(/<v[^>]*>([\s\S]*?)<\/v>/), type = attr(q[1], "t");
+          c[k - 1] = type === "inlineStr" ? runs(q[2]) : !val ? "" : type === "s" ? shared[+val[1]] : {n: type !== "str", v: unxml(val[1])};
+        }
+        const text = i => String(typeof c[i] === "object" ? c[i].v : c[i] ?? "").trim(), uid = parseInt(text(cols.indexOf("uid")), 10);
+        if (!text(0) || !uid) continue;
+        const n = cols.length + 1, dup = +text(cols.indexOf("dup")), kind = dup ? "duplicate" : "main", hex = i => text(i).toLowerCase().padStart(16, "0");
+        const x = hex(n), y = hex(n + 1), bad = t => out.problems.push(`R-${uid} ${kind}: ${t}`);
+        if (!/^[0-9a-f]{16}$/.test(x) || !/^[0-9a-f]{16}$/.test(y)) { bad("Page X or Page Y is missing or damaged in this file"); continue; }
+        if ([n, n + 1].some(i => typeof c[i] === "object" && c[i].n && c[i].v.replace(/\D/g, "").length > 14)) bad("Excel stored a page value as a number, so its last digits may be lost");
+        const f = {}; cols.forEach((k, i) => { f[k] = +text(i); });
+        try { const e = encode(f); if (e.page_x !== x || e.page_y !== y) bad("its Page X / Page Y do not agree with its own columns"); } catch (e) { bad(e.message); }
+        if (out[kind].has(uid)) bad("is listed twice");
+        out[kind].set(uid, [x, y, undefined, text(n + 2).toLowerCase()]); out.order.push(uid + "/" + kind);
+      }
+    }
+    return found && out.order.length ? out : null;
+  }
+
+  function zipStored(files) {
+    const table = Array.from({length: 256}, (_, n) => { for (let k = 8; k--;) n = n & 1 ? n >>> 1 ^ 0xEDB88320 : n >>> 1; return n >>> 0; });
+    const parts = [], central = []; let at = 0;
+    for (const [name, text] of files) {
+      const nm = new TextEncoder().encode(name), d = new TextEncoder().encode(text); let c = ~0; for (const x of d) c = table[(c ^ x) & 255] ^ c >>> 8; c = ~c >>> 0;
+      const head = [20, 0x800, 0, 0, 0x21], h = new DataView(new ArrayBuffer(30)), q = new DataView(new ArrayBuffer(46));
+      h.setUint32(0, 0x04034b50, true); head.forEach((x, i) => h.setUint16(4 + 2 * i, x, true)); [c, d.length, d.length].forEach((x, i) => h.setUint32(14 + 4 * i, x, true)); h.setUint16(26, nm.length, true);
+      q.setUint32(0, 0x02014b50, true); q.setUint16(4, 20, true); head.forEach((x, i) => q.setUint16(6 + 2 * i, x, true)); [c, d.length, d.length].forEach((x, i) => q.setUint32(16 + 4 * i, x, true)); q.setUint16(28, nm.length, true); q.setUint32(42, at, true);
+      parts.push(new Uint8Array(h.buffer), nm, d); central.push(new Uint8Array(q.buffer), nm); at += 30 + nm.length + d.length;
+    }
+    const size = central.reduce((s, p) => s + p.length, 0), e = new DataView(new ArrayBuffer(22));
+    e.setUint32(0, 0x06054b50, true); e.setUint16(8, files.length, true); e.setUint16(10, files.length, true); e.setUint32(12, size, true); e.setUint32(16, at, true);
+    const all = [...parts, ...central, new Uint8Array(e.buffer)], out = new Uint8Array(at + size + 22); let o = 0; for (const p of all) { out.set(p, o); o += p.length; }
+    return out;
+  }
+  // r.tags -> workbook bytes; info: [[label, value]] for the Header sheet; order: "uid/kind" list of the issued tag data
+  function book(r, info, order) {
+    const xml = t => String(t).replace(/[&<>"]/g, c => `&#${c.charCodeAt(0)};`).replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, "");
+    const L = i => (i > 25 ? String.fromCharCode(64 + Math.floor(i / 26)) : "") + String.fromCharCode(65 + i % 26);
+    const sheet = (rows, heads, width) => `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">` +
+      (heads ? `<sheetViews><sheetView workbookViewId="0"><pane ySplit="${heads}" topLeftCell="A${heads + 1}" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>` : "") +
+      `<cols>${width.map((w, i) => `<col min="${i + 1}" max="${i + 1}" width="${w}" customWidth="1"/>`).join("")}</cols><sheetData>` + rows.map((q, i) => `<row r="${i + 1}">` + q.map((v, j) => v === null || v === "" ? "" :
+        typeof v === "number" ? `<c r="${L(j)}${i + 1}" s="2"><v>${v}</v></c>` : `<c r="${L(j)}${i + 1}" s="${i < heads ? 1 : 3}" t="inlineStr"><is><t xml:space="preserve">${xml(v)}</t></is></c>`).join("") + "</row>").join("") + "</sheetData></worksheet>";
+    const pos = new Map((order || []).map((k, i) => [k, i])), key = t => pos.get(t.uid + "/" + t.kind) ?? 1e6;
+    const tags = [...r.tags].sort(by(key, t => t.uid, t => t.kind === "main" ? 0 : 1)), names = ["Header", ...Object.keys(SHEETS)];
+    const bodies = [sheet(info, 0, [28, 90]), ...Object.entries(SHEETS).map(([n, cols]) => sheet([...HEADS[n], ...tags.filter(t => SHEET_OF[t.fields.type] === n).map(t => [...cols.map(k => t.fields[k]), null, t.page_x, t.page_y, shortCrc(t.crc)])], 2, [...cols.map(() => 12), 4, 21, 21, 12]))];
+    const X = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>', R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships", P = "http://schemas.openxmlformats.org/package/2006/", M = "application/vnd.openxmlformats-officedocument.spreadsheetml.";
+    return zipStored([
+      ["[Content_Types].xml", `${X}<Types xmlns="${P}content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="${M}sheet.main+xml"/><Override PartName="/xl/styles.xml" ContentType="${M}styles+xml"/>${names.map((_, i) => `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" ContentType="${M}worksheet+xml"/>`).join("")}</Types>`],
+      ["_rels/.rels", `${X}<Relationships xmlns="${P}relationships"><Relationship Id="rId1" Type="${R}/officeDocument" Target="xl/workbook.xml"/></Relationships>`],
+      ["xl/workbook.xml", `${X}<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="${R}"><sheets>${names.map((n, i) => `<sheet name="${n}" sheetId="${i + 1}" r:id="rId${i + 1}"/>`).join("")}</sheets></workbook>`],
+      ["xl/_rels/workbook.xml.rels", `${X}<Relationships xmlns="${P}relationships">${names.map((_, i) => `<Relationship Id="rId${i + 1}" Type="${R}/worksheet" Target="worksheets/sheet${i + 1}.xml"/>`).join("")}<Relationship Id="rId${names.length + 1}" Type="${R}/styles" Target="styles.xml"/></Relationships>`],
+      ["xl/styles.xml", `${X}<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="2"><font><sz val="10"/><name val="Arial"/></font><font><b/><sz val="10"/><name val="Arial"/></font></fonts><fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FFD9E2F0"/></patternFill></fill></fills><borders count="1"><border/></borders><cellStyleXfs count="1"><xf/></cellStyleXfs><cellXfs count="4"><xf/><xf fontId="1" fillId="2" applyFont="1" applyFill="1" applyAlignment="1"><alignment wrapText="1" vertical="center"/></xf><xf/><xf numFmtId="49" applyNumberFormat="1" applyAlignment="1"><alignment vertical="top" wrapText="1"/></xf></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>`],
+      ...bodies.map((b, i) => [`xl/worksheets/sheet${i + 1}.xml`, b])]);
+  }
+
+  return {open, solve, encode, decode, tagPos, tagPosDup, tagsCsv, csv, readRep, compare, readBook, book};
 })();
 if (typeof module !== "undefined") module.exports = Kavach;
-
 window.Kavach = Kavach;

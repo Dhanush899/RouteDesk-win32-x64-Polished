@@ -1,4 +1,4 @@
-/* Pumped Desk: the version and updates, in the status bar. The app looks for a new version on GitHub when it starts
+/* Pump Data: the version and updates, in the status bar. The app looks for a new version on GitHub when it starts
    and every 15 minutes (electron/updater.cjs). When one has been downloaded this shows it and reloads the page to use
    it; the auto-save keeps the work in progress. Click the version to check now. */
 (function () {
@@ -38,7 +38,7 @@
     const text = document.createElement('span'), now = document.createElement('button'), wait = document.createElement('button');
     now.type = wait.type = 'button'; now.textContent = 'Reload now'; wait.textContent = 'Later';
     const zip = s.needZip && s.needZip.length ? ' Part of it (' + s.needZip.join(', ') + ') needs a new zip.' : '';
-    const paint = () => { text.textContent = 'A new version of Pumped Desk is ready: ' + s.pending.message + ' (' + when(s.pending.date) + '). It loads in ' + left + ' s; your work is kept.' + zip; };
+    const paint = () => { text.textContent = 'A new version of Pump Data is ready: ' + s.pending.message + ' (' + when(s.pending.date) + '). It loads in ' + left + ' s; your work is kept.' + zip; };
     paint();
     tick = setInterval(() => { if (--left <= 0) applyNow(); else paint(); }, 1000);
     now.addEventListener('click', applyNow);

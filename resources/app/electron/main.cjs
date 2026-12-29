@@ -3,7 +3,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { app, BrowserWindow, shell } = require('electron');
 
-// The app was renamed from RouteDesk to Pumped Desk. Keep using the RouteDesk settings folder, so saved traces,
+// The app was renamed from RouteDesk to Pumped Desk and then Pump Data. Keep using the RouteDesk settings folder, so saved traces,
 // trace names, tag marks and the theme carry over (this has to happen before the single-instance lock).
 app.setPath('userData', path.join(app.getPath('appData'), 'RouteDesk'));
 
@@ -92,8 +92,8 @@ async function createWindow() {
     minWidth: 1100,
     minHeight: 720,
     backgroundColor: '#e9edf1',
-    title: 'Pumped Desk — Signalling Layout Inspector',
-    icon: path.join(__dirname, process.platform === 'win32' ? 'pumped-desk.ico' : 'pumped-desk.png'),
+    title: 'Pump Data — Signalling Layout Inspector',
+    icon: path.join(__dirname, process.platform === 'win32' ? 'pump-data.ico' : 'pump-data.png'),
     autoHideMenuBar: true,
     webPreferences: {
       contextIsolation: true,
@@ -120,7 +120,7 @@ if (!hasSingleInstanceLock) {
     }
   });
   app.whenReady().then(() => createWindow()).catch(error => {
-    console.error('Pumped Desk could not start:', error);
+    console.error('Pump Data could not start:', error);
     app.quit();
   });
 }
