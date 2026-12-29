@@ -1965,12 +1965,12 @@
     dialog.showModal();
   }
 
-  /* Tag data workbook (.xlsx) for every tag on the drawing, laid out like the TD workbooks */
+  /* TD workbook (.xlsx) for every tag on the drawing, laid out like the TD workbooks that are added */
   function kavachWorkbook(fileName) {
     if (!kv) throw new Error('Open a DXF layout first');
     if (kv.state === 'waiting') kvRun();
-    if (kv.state !== 'ok') throw new Error('Tag data could not be worked out: ' + kv.error + '. Check KAVACH settings');
-    if (!window.PumpedTD) throw new Error('The tag data workbook writer is not loaded');
+    if (kv.state !== 'ok') throw new Error('The TD workbook could not be made: ' + kv.error + '. Check KAVACH settings');
+    if (!window.PumpedTD) throw new Error('The TD workbook writer is not loaded');
     const d = new Date(), dd = String(d.getDate()).padStart(2, '0') + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + d.getFullYear();
     const home = kv.cfg.station, base = String(fileName || '').replace(/\.[^.]+$/, '');
     const { blob, counts } = window.PumpedTD.build(kv.result, { stationName: home, code: home, stationId: kv.cfg.station_ids[home], stationIds: kv.cfg.station_ids,

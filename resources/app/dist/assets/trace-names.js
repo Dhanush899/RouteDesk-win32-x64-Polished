@@ -1,6 +1,6 @@
 /* RouteDesk - route names for traces.
-   Double-click a trace in the left panel to rename it. Tags.rep holds, for every exported trace (route),
-   a line <route name>|<number of tags> and on the next line that route's tag numbers, comma separated. */
+   Double-click a trace in the left panel to rename it. Tags.rep holds one line for every exported trace (route):
+   <route name>|<number of tags>|<the route's tag numbers, comma separated>. */
 (function () {
   'use strict';
   var names = {};
@@ -18,7 +18,7 @@
     return groups.map(({ id, tags }) => {
       const label = get(file, id, 'Trace ' + id.slice(1)).replace(/[|\r\n]+/g, ' ').trim() || 'Trace ' + id.slice(1);
       const ids = tags.map(tag => tag.match(/^R-(\d+)$/i)?.[1]).filter(Boolean);
-      return label + '|' + ids.length + '\n' + ids.join(',');
+      return label + '|' + ids.length + '|' + ids.join(',');
     }).join('\n');
   }
 
