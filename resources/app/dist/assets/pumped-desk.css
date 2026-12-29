@@ -79,7 +79,7 @@ button.pd-search-hint:hover{border-color:#f3c9c2;background:#fff4f0}
 .tag-row .pd-t-G{background:#f3e8fb;color:#7a3aa8}.tag-row .pd-t-A{background:#fdeaea;color:#b4302a}.tag-row .pd-t-T{background:#e6f5f7;color:#16707c}
 .theme-dark .tag-row .pd-tin{color:#aebccb}.theme-dark .tag-row .pd-type{background:#2a3a4a;color:#dce4eb}
 
-/* ---------- buttons under the tag list: three layouts to choose from (Button layout 1 2 3) */
+/* ---------- buttons under the tag list: Pump data first, every file as a list row, TD data below */
 .tag-actions.pd-actions{display:grid;grid-template-columns:1fr 1fr;gap:7px;margin-top:auto;padding-top:12px;align-items:stretch}
 .pd-actions>*{min-width:0}
 .pd-actions .button{min-width:0;padding-inline:8px;justify-content:center;white-space:nowrap;overflow:hidden;gap:6px}
@@ -93,42 +93,23 @@ button.pd-search-hint:hover{border-color:#f3c9c2;background:#fff4f0}
 .pd-tdstat{overflow:hidden;text-overflow:ellipsis}
 .pd-b-man{grid-area:man}.pd-b-err{grid-area:err}.pd-b-book{grid-area:book}
 .pd-b-tags{grid-area:tags}.pd-b-tagpos{grid-area:tagpos}.pd-b-dup{grid-area:dup}.pd-b-conf{grid-area:conf}.pd-b-pump{grid-area:pump}
-.pd-picker{grid-area:pick}
 .pd-incomplete{color:#d6332a;font-size:10px;font-weight:800;white-space:nowrap}
 .pd-b-man.pd-needs{border-color:#f0a8a1;background:#fff4f2}
 .pd-b-err{border:1px solid #f2a65a;background:#fff3e6;color:#b45309;font-weight:700}
 .pd-b-err:hover{background:#ffe8cc}
 .pd-b-err .pd-count{min-width:18px;padding:1px 6px;border-radius:999px;background:#d97706;color:#fff;font-size:10px}
-.pd-picker{display:flex;align-items:center;justify-content:flex-end;gap:4px;font-size:9px;color:#8a96a3;padding-top:2px}
-.pd-picker span{margin-right:4px;letter-spacing:.04em}
-.pd-picker button{width:22px;height:20px;padding:0;border:1px solid #d5dce2;border-radius:5px;background:#fff;color:#5b6876;font:600 10px/1 inherit;cursor:pointer}
-.pd-picker button.on{background:#172433;border-color:#172433;color:#fff}
-.theme-dark .pd-picker button{background:#1b2733;border-color:#344351;color:#dce4eb}.theme-dark .pd-picker button.on{background:#de4c3e;border-color:#de4c3e}
 .theme-dark .pd-b-err{background:#3a2a17;border-color:#9a5b00;color:#f6c37a}.theme-dark .pd-b-man.pd-needs{background:#352c2d;border-color:#9e5147}
 .theme-dark .pd-sec:after{border-color:#344351}
 
-/* 1 · Grouped: TD data first, then the exports in pairs, Pump data across the bottom */
-.pd-actions[data-layout="1"]{grid-template-areas:"s1 s1" "td td" "man book" "err err" "s2 s2" "tags tagpos" "dup conf" "pump pump" "pick pick"}
-.pd-actions[data-layout="1"]:not(:has(.pd-b-err)){grid-template-areas:"s1 s1" "td td" "man book" "s2 s2" "tags tagpos" "dup conf" "pump pump" "pick pick"}
-.pd-actions[data-layout="1"]:not(:has(.pd-tdrow)){grid-template-areas:"s2 s2" "tags tagpos" "dup conf" "pump pump" "pick pick"}
-.pd-actions[data-layout="1"] .pd-b-pump{height:40px;font-size:13px}
-
-/* 2 · Pump data first: the main button on top, every file as a list row, TD data below */
-.pd-actions[data-layout="2"]{grid-template-areas:"pump pump" "s2 s2" "tags tags" "tagpos tagpos" "dup dup" "conf conf" "s1 s1" "td td" "man err" "book book" "pick pick"}
-.pd-actions[data-layout="2"]:not(:has(.pd-b-err)){grid-template-areas:"pump pump" "s2 s2" "tags tags" "tagpos tagpos" "dup dup" "conf conf" "s1 s1" "td td" "man man" "book book" "pick pick"}
-.pd-actions[data-layout="2"]:not(:has(.pd-tdrow)){grid-template-areas:"pump pump" "s2 s2" "tags tags" "tagpos tagpos" "dup dup" "conf conf" "pick pick"}
+.pd-actions[data-layout="2"]{grid-template-areas:"pump pump" "s2 s2" "tags tags" "tagpos tagpos" "dup dup" "conf conf" "s1 s1" "td td" "man err" "book book"}
+.pd-actions[data-layout="2"]:not(:has(.pd-b-err)){grid-template-areas:"pump pump" "s2 s2" "tags tags" "tagpos tagpos" "dup dup" "conf conf" "s1 s1" "td td" "man man" "book book"}
+.pd-actions[data-layout="2"]:not(:has(.pd-tdrow)){grid-template-areas:"pump pump" "s2 s2" "tags tags" "tagpos tagpos" "dup dup" "conf conf"}
 .pd-actions[data-layout="2"] .pd-b-pump{height:44px;font-size:14px}
 .pd-actions[data-layout="2"] :is(.pd-b-tags,.pd-b-tagpos,.pd-b-dup,.pd-b-conf,.pd-b-book){justify-content:flex-start;height:32px;border-radius:6px}
 .pd-actions[data-layout="2"] :is(.pd-b-tags,.pd-b-tagpos,.pd-b-dup,.pd-b-conf,.pd-b-book) svg{order:3;margin-left:auto;flex:none}
 .pd-actions[data-layout="2"] :is(.pd-b-tags,.pd-b-tagpos,.pd-b-dup,.pd-b-conf,.pd-b-book) .pd-hint{display:inline;order:2;margin-left:8px}
 
-/* 3 · Compact tiles: three across, the icon above the name */
-.pd-actions[data-layout="3"]{grid-template-columns:repeat(3,1fr);grid-template-areas:"td td td" "man err book" "tags tagpos dup" "conf pump pump" "pick pick pick"}
-.pd-actions[data-layout="3"]:not(:has(.pd-b-err)){grid-template-areas:"td td td" "man man book" "tags tagpos dup" "conf pump pump" "pick pick pick"}
-.pd-actions[data-layout="3"]:not(:has(.pd-tdrow)){grid-template-areas:"tags tagpos dup" "conf pump pump" "pick pick pick"}
-.pd-actions[data-layout="3"] .pd-sec{display:none}
-.pd-actions[data-layout="3"] :is(.pd-b-man,.pd-b-err,.pd-b-book,.pd-b-tags,.pd-b-tagpos,.pd-b-dup,.pd-b-conf,.pd-b-pump){flex-direction:column;height:auto;min-height:52px;padding:6px 4px;gap:3px;font-size:10.5px;white-space:normal;text-align:center;line-height:1.15}
-.pd-actions[data-layout="3"] .pd-b-man .pd-incomplete{font-size:9px}
+
 /* TD errors window */
 .pd-tderr .pd-kv-body{display:block}
 .pd-tderr .pd-kv-body section{margin-bottom:12px}
@@ -147,4 +128,3 @@ button.pd-search-hint:hover{border-color:#f3c9c2;background:#fff4f0}
 .pd-actions .pd-lbl{flex:0 1 auto}
 .pd-actions[data-layout="2"] .pd-lbl{flex:none}
 .pd-actions[data-layout="2"] .pd-hint{min-width:0;flex:0 1 auto}
-.pd-actions[data-layout="3"] .pd-ext{display:block}

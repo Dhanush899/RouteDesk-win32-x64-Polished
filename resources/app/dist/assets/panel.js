@@ -1,14 +1,11 @@
 /* Pump Data: the right-hand data panel can be hidden and shown (the tab on its left edge, or Ctrl+B) and made wider
    or narrower by dragging that edge; the drawing takes the room that is left. The width is kept on this computer and
-   fitted to every window size, so it works on any screen. Also the choice of button layout (1, 2 or 3). */
+   fitted to every window size, so it works on any screen. */
 (function () {
   const KEY_W = 'pumpdata-right-width', KEY_OFF = 'pumpdata-right-hidden', KEY_L = 'pumpdata-button-layout';
   const get = (k, d) => { try { const v = localStorage.getItem(k); return v === null ? d : v; } catch (e) { return d; } };
   const put = (k, v) => { try { if (v === null) localStorage.removeItem(k); else localStorage.setItem(k, String(v)); } catch (e) { /* this session only */ } };
-  window.PumpLayout = {
-    get: () => { const v = Number(get(KEY_L, 1)); return v >= 1 && v <= 3 ? v : 1; },
-    set: n => { put(KEY_L, n); try { window.RouteDeskNames.bump(); } catch (e) { /* shown on the next change */ } },
-  };
+  put(KEY_L, null);      // the choice of button layout is gone: there is one layout now
   const MIN = 260, CENTER_MIN = 380;
   let ws = null, handle = null, btn = null, ro = null;
   const narrow = () => window.matchMedia('(max-width: 1020px)').matches;
