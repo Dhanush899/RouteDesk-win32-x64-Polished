@@ -1,4 +1,4 @@
-/* KAVACH tag data tool, calculation part (from the newer KAVACH_Tag_Tool_1.html, unchanged): reads the RFID layout DXF
+/* KAVACH tag data tool (version 5), calculation part from KAVACH_Tag_Tool.html, unchanged: reads the RFID layout DXF
    and encodes every tag's Page X / Page Y (Annexure-D fields, CRC-30/CDMA). Pump Data uses it for page x / page y when
    no TD workbook is added, to check an added TD workbook (TD errors), and for the TD workbook (.xlsx) export. */
 /* KAVACH RFID layout (DXF text) -> Page X / Page Y. Same rules as kavach_layout.py. No dependencies. */
@@ -216,7 +216,7 @@ const Kavach = (() => {
   const DEFAULTS = {version: 1, lc_approach: 0, gate_type: 0, whistle: 1, whistle_type: 0, corr_type: 0};
   const by = (...f) => (a, b) => { for (const g of f) { const x = g(a), y = g(b); if (x < y) return -1; if (x > y) return 1; } return 0; };
   const least = (list, f) => list.reduce((m, x) => { const v = f(x); return !m || v < m[0] ? [v, x] : m; }, null)?.[1];
-  const COMM = /^(.+?)\s+COMM\.?\s+(?:ENTRY|EXIT)$/;
+  const COMM = /^(.+?)\s*\bCOMM\.?\s*(?:ENTRY|EXIT)$/;
 
   const stationName = s => s.replace(/\s+/g, " ").replace(/\s*\(\s*/g, " (").trim();   // "LSC-10(X)" and "LSC-10 (X)" are one station
 
@@ -231,6 +231,7 @@ const Kavach = (() => {
     });
   }
   function open(buf) {
+    if (typeof buf !== "string" && /^AC1\d{3}/.test(String.fromCharCode(...new Uint8Array(buf.buffer || buf, buf.byteOffset || 0, 6)))) throw new Error("This is a DWG file. Open it in AutoCAD and use Save As > DXF, then choose the DXF file.");
     const ents = readDxf(typeof buf === "string" ? buf : decodeBytes(buf)), texts = readTexts(ents);
     const seen = new Map();
     for (const t of texts) { const m = t.s.match(COMM); if (m) { const n = stationName(m[1]); seen.set(n, [...(seen.get(n) || []), t.xy[0]]); } }
@@ -241,14 +242,14 @@ const Kavach = (() => {
     for (const t of texts) {
       const m = t.s.match(/^ID\s*-\s*(\d{4,5})$/); if (!m) continue;
       const c = least(texts.filter(k => COMM.test(k.s) && k.xy[1] > t.xy[1] && k.xy[1] - t.xy[1] < 8), k => dist(k.mid, t.mid));
-      if (c && dist(c.mid, t.mid) < 25) { const n = stationName(c.s.match(COMM)[1]); (ids[n] = ids[n] || new Set()).add(+m[1]); }
+      if (c && dist(c.mid, t.mid) < 45) { const n = stationName(c.s.match(COMM)[1]); (ids[n] = ids[n] || new Set()).add(+m[1]); }
     }
     for (const n in ids) if (ids[n].size === 1) ids[n] = [...ids[n]][0]; else delete ids[n];
     return {ents, texts, title, ids, stations: [...seen.keys()].sort(), home: home ? home[0] : [...seen.keys()][0] ?? null, labels: xs.length};
   }
 
   function solve(doc, cfg) {
-    const {ents, texts} = doc, warnings = [], warn = (uid, message) => warnings.push({uid, message});
+    const {ents, texts} = doc, warnings = [], warn = (uid, message) => warnings.push({uid, message}), skipped = [], lost = (uid, message) => { skipped.push(uid); warn(uid, message); };
     const polylines = ents.filter(e => e.type === "LWPOLYLINE").map(e => {
       const pts = []; let x = null;
       for (const [c, v] of e.g) { if (c === 10) x = +v; else if (c === 20 && x !== null) { const p = [x, +v]; if (!pts.length || dist(p, pts[pts.length - 1]) > .05) pts.push(p); x = null; } }
@@ -311,10 +312,10 @@ const Kavach = (() => {
         }
       } else if (n === 4 && Math.min(...side) > 2.5 && Math.max(...side) < 9) shapes.push([p, centroid(p), null]);
     }
-    const symbols = [];
-    for (const t of texts) if (/^[NSXGLTA]$/.test(t.s)) {
+    const symbols = [], strange = [];
+    for (const t of texts) if (/^[A-Z]$/.test(t.s)) {
       const tri = !"TA".includes(t.s), fit = shapes.filter(s => (s[2] !== null) === tri && polyDist(t.mid, s[0]) < .8);
-      if (fit.length) { const s = least(fit, s => dist(centroid(s[0]), t.mid)); symbols.push({letter: t.s, xy: s[1], axis: s[2], at: centroid(s[0])}); }
+      if (fit.length) { const s = least(fit, s => dist(centroid(s[0]), t.mid)); if (!"NSXGLTAD".includes(t.s)) { strange.push([t.s, centroid(s[0])]); continue; } symbols.push({letter: t.s, xy: s[1], axis: s[2], at: centroid(s[0])}); }
     }
 
     // labels
@@ -337,7 +338,10 @@ const Kavach = (() => {
       if (!sym.has(i) && drawn.has(uid)) return;               // the ID is only listed in a table here
       if (seen.has(uid)) return warn(uid, "tag ID appears more than once on the drawing");
       seen.add(uid);
-      if (!sym.has(i)) return warn(uid, "no tag symbol found beside the label; tag skipped");
+      if (!sym.has(i)) {
+        const odd = least(strange, q => dist(q[1], t.mid));
+        return lost(uid, odd && dist(odd[1], t.mid) < 16 ? `tag symbol '${odd[0]}' is not known to this tool; TAG NOT CALCULATED` : "no tag symbol found beside the label; TAG NOT CALCULATED");
+      }
       const s = symbols[sym.get(i)], tag = {uid, letter: s.letter, xy: s.xy, axis: s.axis};
       if (s.letter === "A") {
         for (const n of [1, 2]) {
@@ -347,7 +351,7 @@ const Kavach = (() => {
           if (b && b[0] < 14) tag[n === 1 ? "abs_loc" : "abs_loc2"] = Math.round(+b[1] * 1000);
         }
       } else if (km.has(i)) tag.abs_loc = kms[km.get(i)][0];
-      if (tag.abs_loc === undefined || (s.letter === "A" && tag.abs_loc2 === undefined)) return warn(uid, "no location text found beside the label; tag skipped");
+      if (tag.abs_loc === undefined || (s.letter === "A" && tag.abs_loc2 === undefined)) return lost(uid, "no location text found beside the label; TAG NOT CALCULATED");
       tags.push(tag);
     });
     if (!tags.length) throw new Error("No RFID tags (R-nnn labels with a symbol and location) were found on this drawing.");
@@ -372,7 +376,8 @@ const Kavach = (() => {
     }
 
     // signal names: ahead of the tag, normally on the left of travel
-    const names = texts.filter(k => /^[SA]\d+(\s*\(FOG\))?$/.test(k.s)), pairs = [];
+    // "S19", "S19(MIA)", "A502 (FOG)", "UP ADV STR S20 CUM ..."; never the distant signals (DID S19, DD OF S19, DD IBS S37)
+    const names = texts.map(k => { const m = k.s.match(/^([SA]\d+)(?:\s*\([^)]*\))?(?:\s+CUM\b.*)?$/s) || k.s.match(/\bSTR\w*\.?\s*(S\d+)\b/); return m && {...k, s: m[1]}; }).filter(k => k), pairs = [];
     tags.forEach((t, i) => {
       t.signal = null;
       if (t.letter !== "S") return;
@@ -381,7 +386,7 @@ const Kavach = (() => {
         if (ahead > -12 && ahead < 45 && Math.abs(side) < 27) pairs.push([Math.abs(ahead) + 1.5 * Math.abs(side) + (side < 0 ? 40 : 0), i, j]);
       });
     });
-    for (const [i, j] of assign(pairs, Infinity)) tags[i].signal = names[j].s.split("(")[0].trim();
+    for (const [i, j] of assign(pairs, Infinity)) tags[i].signal = names[j].s;
 
     // station IDs and section types
     const ids = cfg.station_ids, home = cfg.station;
@@ -390,7 +395,15 @@ const Kavach = (() => {
     for (const n in doc.ids || {}) if (ids[n] !== undefined && ids[n] !== doc.ids[n]) warn(null, `${n}: the drawing says station ID ${doc.ids[n]} but ${ids[n]} was entered; used ${ids[n]}`);
     const centre = tags.reduce((s, t) => s + t.xy[0], 0) / tags.length;
     const red = polylines.filter(([p, isRed]) => isRed && p.length === 4 && Math.abs(area2(p)) / 2 > 100).map(q => q[0]);
-    for (const t of tags) Object.assign(t, {stn_nom: ids[home], stn_rev: ids[home], sec_nom: 0, sec_rev: 0, comm_point: t.letter === "S" && red.some(g => inside(t.xy, g))});
+    for (const t of tags) Object.assign(t, {stn_nom: ids[home], stn_rev: ids[home], sec_nom: 0, sec_rev: 0, comm_point: false});
+    const boxed = new Set();
+    for (const g of red) {                 // the tag in a border box is normally the signal tag, but can be a normal tag
+      const inBox = tags.filter(t => "SN".includes(t.letter) && inside(t.xy, g)), s = inBox.filter(t => t.letter === "S"), pick = s.length ? s : inBox;
+      const near = texts.some(k => COMM.test(k.s) && k.mid[0] > Math.min(...g.map(p => p[0])) - 130 && k.mid[0] < Math.max(...g.map(p => p[0])) + 130 && k.mid[1] > Math.min(...g.map(p => p[1])) - 90 && k.mid[1] < Math.max(...g.map(p => p[1])) + 90);
+      if (s.length || near) for (const t of pick) t.comm_point = true;
+      if (near) boxed.add(g);
+      if (near && !pick.length) warn(null, `a COMM. ENTRY/EXIT box near x=${Math.round(g[0][0])} holds no tag; check the station border there`);
+    }
     const isAuto = t => (t.signal || "S")[0] === "A", touches = (t, tin) => t.tin_nom === tin || t.tin_rev === tin;
     const auto = [...new Set(tags.filter(isAuto).flatMap(t => [t.tin_nom, t.tin_rev]))].sort((a, b) => a - b);
     const approach = {left: new Map(), right: new Map()};
@@ -439,8 +452,46 @@ const Kavach = (() => {
     for (const tin of new Set(bordered)) {
       const line = tags.filter(t => touches(t, tin)), xs = line.filter(t => t.comm_point), at = xs.map(t => t.xy[0]);
       const min = Math.min(...at), max = Math.max(...at), lo = at.some(x => x < centre) ? min : -Infinity, hi = at.some(x => x >= centre) ? max : Infinity;
-      const approachTags = xs.map(b => least(line.filter(t => t.letter === "N" && t.axis[0] * b.axis[0] > 0 && (b.xy[0] - t.xy[0]) * b.axis[0] > 0), t => Math.abs(t.xy[0] - b.xy[0])));
+      const approachTags = xs.filter(b => b.letter === "S").map(b => least(line.filter(t => t.letter === "N" && t.axis[0] * b.axis[0] > 0 && (b.xy[0] - t.xy[0]) * b.axis[0] > 0), t => Math.abs(t.xy[0] - b.xy[0])));
       for (const t of line) if ((t.xy[0] < lo - .01 || t.xy[0] > hi + .01) && !approachTags.includes(t)) t.own = false;
+    }
+
+    // the drawing checks itself: border table and written distances
+    const title = texts.find(k => /^BORDER\s+(?:LINE\s+)?TAGS$/i.test(k.s));
+    if (title) {
+      const listed = new Set(texts.filter(k => /^R\s*-\s*\d+$/.test(k.s) && Math.abs(k.xy[0] - title.xy[0]) < 90 && title.xy[1] - k.xy[1] > 0 && title.xy[1] - k.xy[1] < 110).map(k => +k.s.match(/\d+/)[0]));
+      const found = new Set(tags.filter(t => t.comm_point).map(t => t.uid));
+      for (const u of listed) if (!found.has(u)) warn(u, "is in the BORDER LINE TAGS table but no border box was found around it; check station IDs on this line");
+      if (listed.size) for (const u of found) if (!listed.has(u)) warn(u, "is in a border box but not in the BORDER LINE TAGS table; check station IDs on this line");
+    }
+    for (const e of ents.filter(e => e.type === "DIMENSION")) {
+      const m = e.get(1, "").match(/(\d+)\s*m\b/i); if (!m) continue;
+      const ends = [[13, 23], [14, 24]].map(([a, b]) => [+e.get(a, 0), +e.get(b, 0)]).map(q => tags.filter(t => Math.abs((t.axis ? t.xy[0] + 2.5 * t.axis[0] : t.xy[0]) - q[0]) < 5 && Math.abs(t.xy[1] - q[1]) < 40));
+      const pairs = ends[0].flatMap(a => ends[1].map(b => [a, b])).filter(([a, b]) => a !== b && Math.abs(a.xy[1] - b.xy[1]) < 4);
+      if (!pairs.length) continue;
+      const gaps = pairs.flatMap(([a, b]) => [a.abs_loc, a.abs_loc2].flatMap(p => [b.abs_loc, b.abs_loc2].map(q => Math.abs(p - q)))).filter(v => v >= 0);
+      if (Math.min(...gaps.map(v => Math.abs(v - m[1]))) > 2) warn(pairs[0][0].uid, `the drawing writes ${m[1]} m to R-${pairs[0][1].uid}, but their locations are ${gaps[0]} m apart; one of them is wrong`);
+    }
+
+    // along one line the locations must rise from left to right
+    const real = t => +(((cfg.overrides || {})[t.uid] || {}).abs_loc ?? t.abs_loc), lined = new Set();
+    for (const t0 of [...tags].sort((a, b) => a.xy[0] - b.xy[0])) {
+      if (lined.has(t0) || !t0.tin_nom) continue;
+      const line = tags.filter(o => Math.abs(o.xy[1] - t0.xy[1]) < 4 && touches(o, t0.tin_nom)).sort((a, b) => a.xy[0] - b.xy[0]);
+      line.forEach(o => lined.add(o));
+      const best = line.map(() => 1), prev = line.map(() => -1);
+      line.forEach((o, i) => { for (let j = 0; j < i; j++) if (real(line[j]) <= real(o) + 2 && best[j] + 1 > best[i]) { best[i] = best[j] + 1; prev[i] = j; } });
+      const good = new Set(); for (let i = best.indexOf(Math.max(...best)); i >= 0; i = prev[i]) good.add(i);
+      line.forEach((o, i) => {
+        if (good.has(i)) return;
+        const l = line.filter((_, j) => j < i && good.has(j)).pop(), r = line.find((_, j) => j > i && good.has(j));
+        warn(o.uid, `location ${real(o)} is out of order on its line: it is drawn ${l ? `after R-${l.uid} (${real(l)})` : ""}${l && r ? " and " : ""}${r ? `before R-${r.uid} (${real(r)})` : ""}; one of these locations is wrong on the drawing`);
+        lined.add(o.uid);
+      });
+    }
+    for (const t of tags) {                // loop lines have few tags: compare with everything drawn above and below
+      const c = tags.filter(o => o !== t && Math.abs(o.xy[0] - t.xy[0]) < 60).map(real).sort((a, b) => a - b), gap = c.length > 3 ? real(t) - c[c.length >> 1] : 0;
+      if (Math.abs(gap) > 850 && !lined.has(t.uid)) warn(t.uid, `location ${real(t)} is ${Math.abs(gap)} m away from the other tags drawn above and below it; check the location on the drawing`);
     }
 
     // gate, adjacent line and adjustment fields
@@ -461,7 +512,7 @@ const Kavach = (() => {
         const ahead = gates.filter(g => (g[1].xy[0] > t.xy[0]) === nominal);
         if (!ahead.length) {
           const own = ((cfg.overrides || {})[t.uid] || {}).gate_id;
-          if (own === undefined) { warn(t.uid, "its gate is not on this drawing; tag left out. Enter gate_id for it as a correction to include it"); return null; }
+          if (own === undefined) { warn(t.uid, "its gate is not on this drawing; tag left out. Enter gate_id for it as a correction to include it"); skipped.push(t.uid); return null; }
           return {gate_id: own, gate_alpha: 0, gate_dist: d[1]};
         }
         m = least(ahead, g => Math.abs(g[1].xy[0] - t.xy[0]))[0];
@@ -472,8 +523,8 @@ const Kavach = (() => {
     const adjacent = t => {
       const side = (t.xy[0] < centre ? [approach.left, approach.right] : [approach.right, approach.left]).find(s => s.has(t.tin_nom) || s.has(t.tin_rev)) || new Map();
       const rank = [...side.keys()].sort((a, b) => side.get(b) - side.get(a)), me = rank.findIndex(n => touches(t, n));
-      const o = rank.filter(n => !touches(t, n)).sort(by(n => Math.abs(rank.indexOf(n) - me), n => rank.indexOf(n)));   // nearest line first
-      if (me > 0 && me < rank.length - 1) warn(t.uid, `TIN ${rank[me - 1]} and TIN ${rank[me + 1]} are equally near; the upper line was written first`);
+      const o = rank.filter(n => !touches(t, n)).sort(by(n => Math.abs(rank.indexOf(n) - me), n => cfg.adjacent_tie === "lower" ? -rank.indexOf(n) : rank.indexOf(n)));   // nearest line first
+      if (me > 0 && me < rank.length - 1) warn(t.uid, `TIN ${rank[me - 1]} and TIN ${rank[me + 1]} are equally near; the ${cfg.adjacent_tie === "lower" ? "lower" : "upper"} line was written first`);
       if (!o.length || o.length > 5) warn(t.uid, `${o.length} adjacent lines found`);
       return Object.fromEntries([0, 1, 2, 3, 4].map(i => ["adj" + (i + 1), o[i] || 0]));
     };
@@ -505,14 +556,22 @@ const Kavach = (() => {
           return o !== t && o.letter === "X" && o.axis[0] * t.axis[0] > 0 && along > 0 && along < 60 && Math.abs(dy * t.axis[0] - dx * t.axis[1]) < 5; });
         f.comm_nom = +(nominal || second); f.comm_rev = +(!nominal || second);
       }
-      if ("NSXT".includes(a)) Object.assign(f, {type: 9, stn_nom: t.stn_nom, stn_rev: t.stn_rev, placement: {N: 0, S: nominal ? 1 : 2, X: nominal ? 4 : 5, T: 3}[a]});
+      if ("NSXTD".includes(a)) Object.assign(f, {type: 9, stn_nom: t.stn_nom, stn_rev: t.stn_rev, placement: {N: 0, S: nominal ? 1 : 2, X: nominal ? 4 : 5, T: 3, D: nominal ? 8 : 9}[a]});
       else if (a === "G") {
         const g = gate(t, nominal); if (!g) { t.skip = true; continue; }
+        if (!t.own) {                      // beyond the border, but the gate it announces is inside
+          const at = t.abs_loc + (nominal ? 1 : -1) * g.gate_dist, b = tags.filter(o => o.comm_point && touches(o, t.tin_nom)).map(o => [o.abs_loc, o.xy[0]]);
+          const lo = Math.min(...b.filter(q => q[1] < centre).map(q => q[0])), hi = Math.max(...b.filter(q => q[1] >= centre).map(q => q[0]));
+          if ((lo === Infinity || at > lo) && (hi === -Infinity || at < hi)) warn(t.uid, `gate tag beyond the border, but gate ${g.gate_id} is inside this station's area; check whether this station's tag data must include it`);
+        }
         Object.assign(f, {type: 10, placement: 0, lc_dir: +!nominal, ...g, lc_approach: def.lc_approach, gate_type: def.gate_type, whistle: def.whistle, whistle_type: def.whistle_type});
       }
       else if (a === "L") Object.assign(f, {type: 11, ...adjacent(t)});
       else Object.assign(f, {type: 12, abs_loc2: t.abs_loc2, corr_type: def.corr_type, ...resets(t)});
-      Object.assign(f, (cfg.overrides || {})[t.uid] || {});
+      const {include, ...changes} = (cfg.overrides || {})[t.uid] || {};
+      if (include !== undefined) t.own = include > 0;
+      Object.assign(f, changes);
+      if (f.type === 10 && (f.gate_dist < 600 || f.gate_dist > 800)) warn(t.uid, `gate distance ${f.gate_dist} m is unusual (issued data for MIA, LSC-10 and PNKD has 600 to 740 m); check this tag's location and distance on the drawing`);
       const d = {...f, dup: 1};
       if (t.direction) { d.abs_loc += nominal ? 4 : -4; if (a === "G") d.gate_dist -= 4; }
       t.main = f; t.duplicate = d;
@@ -521,7 +580,9 @@ const Kavach = (() => {
       const f = t[kind];
       rows.push({uid: t.uid, kind, abs_loc: f.abs_loc, ...encode(f), direction: t.direction, signal: t.signal, own: t.own, fields: f});
     }
-    return {tags: rows, warnings};
+    // questions already answered by a correction
+    const done = w => { const o = (cfg.overrides || {})[w.uid] || {}; return /^gate tag beyond/.test(w.message) && o.include !== undefined || /equally near/.test(w.message) && o.adj1 !== undefined; };
+    return {tags: rows, warnings: warnings.filter(w => !done(w)), skipped};
   }
 
   // ---------- outputs ----------
@@ -553,6 +614,10 @@ const Kavach = (() => {
       if (t.kind === "main" && w[2] !== undefined && w[2] !== t.signal) add("signal name (not in Page X/Y)", t.signal, w[2]);
       if (w[0] === t.page_x && w[1] === t.page_y) { same++; continue; }
       const a = decode(t.page_x, t.page_y), b = decode(w[0], w[1]), n = diffs.length;
+      const lines = f => [1, 2, 3, 4, 5].map(i => f["adj" + i]), text = f => lines(f).filter(v => v).join(", ");
+      if (a.type === 11 && b.type === 11 && text(a) !== text(b) && lines(a).sort().join() === lines(b).sort().join()) {
+        add("adjacent lines: same lines, different order", text(a), text(b)); for (let i = 1; i < 6; i++) a["adj" + i] = b["adj" + i];
+      }
       for (const k of new Set([...Object.keys(a), ...Object.keys(b)])) if (a[k] !== b[k]) add(k, a[k], b[k]);
       if (n === diffs.length) add("CRC only", t.page_y, w[1]);
     }
@@ -594,17 +659,17 @@ const Kavach = (() => {
     const shared = z["xl/sharedStrings.xml"] ? [...(await z["xl/sharedStrings.xml"]()).matchAll(/<si>([\s\S]*?)<\/si>|<si\/>/g)].map(m => runs(m[1] || "")) : [];
     const out = {main: new Map(), duplicate: new Map(), order: [], problems: []}; let found = 0;
     for (const m of (await z["xl/workbook.xml"]()).matchAll(/<sheet\s([^>]*)>/g)) {
-      const name = attr(m[1], "name"), cols = SHEETS[name]; if (!cols) continue;
-      found++;
+      const name = attr(m[1], "name"), cols = SHEETS[name], grid = [];
       const path = rel[attr(m[1], "r:id")], xml = await z[path[0] === "/" ? path.slice(1) : "xl/" + path]();
       for (const row of xml.matchAll(/<row\s([^>]*)>([\s\S]*?)<\/row>/g)) {
-        if (+attr(row[1], "r") < 3) continue;
-        const c = [];
+        const c = []; grid[+attr(row[1], "r")] = c;
         for (const q of row[2].matchAll(/<c\s([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g)) {
           let k = 0; for (const ch of attr(q[1], "r").replace(/\d/g, "")) k = k * 26 + ch.charCodeAt(0) - 64;
           const val = (q[2] || "").match(/<v[^>]*>([\s\S]*?)<\/v>/), type = attr(q[1], "t");
           c[k - 1] = type === "inlineStr" ? runs(q[2]) : !val ? "" : type === "s" ? shared[+val[1]] : {n: type !== "str", v: unxml(val[1])};
         }
+        if (!cols || +attr(row[1], "r") < 3) continue;
+        found++;
         const text = i => String(typeof c[i] === "object" ? c[i].v : c[i] ?? "").trim(), uid = parseInt(text(cols.indexOf("uid")), 10);
         if (!text(0) || !uid) continue;
         const n = cols.length + 1, dup = +text(cols.indexOf("dup")), kind = dup ? "duplicate" : "main", hex = i => text(i).toLowerCase().padStart(16, "0");
@@ -616,6 +681,24 @@ const Kavach = (() => {
         if (out[kind].has(uid)) bad("is listed twice");
         out[kind].set(uid, [x, y, undefined, text(n + 2).toLowerCase()]); out.order.push(uid + "/" + kind);
       }
+      if (cols) continue;
+      // "formatted" tag data: one tag per column, headed 522/M or 522/D, with the field names in the first column
+      const val = (q, i) => String(typeof grid[q]?.[i] === "object" ? grid[q][i].v : grid[q]?.[i] ?? "").trim();
+      for (let q = 1; q < grid.length; q++) (grid[q] || []).forEach((_, i) => {
+        const h = val(q, i).match(/^(\d+)\s*\/\s*([MD])$/i); if (!h) return;
+        const at = want => { for (let k = q + 1; k < q + 30 && k < grid.length; k++) if (want.test(val(k, 0).replace(/\s/g, ""))) return val(k, i); return ""; };
+        const uid = +h[1], kind = h[2].toUpperCase() === "D" ? "duplicate" : "main", x = at(/^PAGE-?X$/i).toLowerCase().padStart(16, "0"), y = at(/^PAGE-?Y$/i).toLowerCase().padStart(16, "0");
+        const bad = t => out.problems.push(`R-${uid} ${kind}: ${t}`);
+        found++;
+        if (!/^[0-9a-f]{16}$/.test(x) || !/^[0-9a-f]{16}$/.test(y)) return bad("Page X or Page Y is missing or damaged in this file");
+        try {
+          const f = decode(x, y), e = encode(f);
+          if (e.page_y !== y) bad("its CRC is wrong");
+          if (f.uid !== uid || +at(/^UniqueID/i) !== uid || +at(/^AbsoluteLoc/i) !== f.abs_loc || +at(/^TINin?Nom|^TIN1/i) !== f.tin_nom || +at(/^TINin?Rev|^TIN2/i) !== f.tin_rev || f.dup !== +(kind === "duplicate")) bad("its Page X / Page Y do not agree with its own columns");
+        } catch (e) { bad(e.message); }
+        if (out[kind].has(uid)) bad("is listed twice");
+        out[kind].set(uid, [x, y, undefined, at(/^CRC$/i).toLowerCase()]); out.order.push(uid + "/" + kind);
+      });
     }
     return found && out.order.length ? out : null;
   }

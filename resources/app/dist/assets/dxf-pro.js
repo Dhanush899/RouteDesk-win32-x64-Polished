@@ -1766,6 +1766,16 @@
     return out;
   }
 
+  /* a TD workbook: the usual sheets with UID / Page#X / Page#Y columns, else the "formatted" tag data (one tag per
+     column, headed 522/M or 522/D) that the KAVACH tool reads */
+  async function readTd(file) {
+    let err;
+    try { return await readTagData(file); } catch (e) { err = e; }
+    const b = await tdReadBook(file);
+    if (!b || !(b.main.size || b.duplicate.size)) throw err;
+    const conv = m => new Map([...m].map(([u, v]) => [String(u), { x: v[0], y: v[1] }]));
+    return { name: file.name, map: conv(b.main), dupMap: conv(b.duplicate), ambiguous: new Set(), count: b.main.size, dupCount: b.duplicate.size, sheets: ['formatted tag data'] };
+  }
   async function readTagData(file) {
     const files = await unzipText(new Uint8Array(await file.arrayBuffer()), n => /^xl\/(workbook\.xml|_rels\/workbook\.xml\.rels|sharedStrings\.xml|worksheets\/[^/]+\.xml)$/i.test(n));
     const doc = t => new DOMParser().parseFromString(t || '<x/>', 'application/xml'), all = (el, tag) => [...el.getElementsByTagNameNS('*', tag)];
@@ -1868,7 +1878,7 @@
   const KV_STORE = 'pumpeddesk-kavach-settings';      // same key as before, so entered IDs carry over
   const KV_KNOWN = { PNKD: 37074, GMC: 37075, 'LSC-104': 37073, BEO: 37151, BDL: 37152, 'BEO-RH1-GAE': 37150 };
   const kvSet = (() => {
-    const d = { ids: {}, home: {}, fixes: {}, gate_type: 0, whistle: 1, whistle_type: 0 };
+    const d = { ids: {}, home: {}, fixes: {}, gate_type: 0, whistle: 1, whistle_type: 0, adjacent_tie: 'upper' };
     try { return Object.assign(d, JSON.parse(localStorage.getItem(KV_STORE) || '{}') || {}); } catch (e) { return d; }
   })();
   const kvKeep = () => { try { localStorage.setItem(KV_STORE, JSON.stringify(kvSet)); } catch (e) { /* kept for this session */ } };
@@ -1897,7 +1907,7 @@
       const doc = kvDoc(), home = kvSet.home[kv.sig] || doc.home || doc.stations[0] || 'This station';
       const ids = {}, missing = [];
       for (const n of new Set([...doc.stations, home])) { const v = kvSet.ids[n] ?? kvAuto(doc, n); if (Number.isInteger(v)) ids[n] = v; else missing.push(n); }
-      kv.cfg = { station: home, station_ids: ids, defaults: { gate_type: kvSet.gate_type, whistle: kvSet.whistle, whistle_type: kvSet.whistle_type }, overrides: {} };
+      kv.cfg = { station: home, station_ids: ids, defaults: { gate_type: kvSet.gate_type, whistle: kvSet.whistle, whistle_type: kvSet.whistle_type }, adjacent_tie: kvSet.adjacent_tie === 'lower' ? 'lower' : 'upper', overrides: {} };
       if (missing.length) {
         kv.needs = missing.map(n => 'the station ID for ' + n);
         throw new Error('the station ID for ' + missing.join(', ') + (missing.length > 1 ? ' are' : ' is') + ' needed');
@@ -1909,13 +1919,19 @@
       for (const [u, f] of Object.entries(overrides)) {
         const t = result.tags.find(r => r.uid === +u);
         if (!t) { kv.needs = ['a correction for a tag on this drawing (R-' + u + ' is not)']; throw new Error('correction for R-' + u + ': that tag is not on this drawing'); }
-        for (const k of Object.keys(f)) if (!(k in window.Kavach.decode(t.page_x, t.page_y)) || ['uid', 'type', 'dup'].includes(k)) { kv.needs = ['a correction field that R-' + u + ' has ("' + k + '" is not)']; throw new Error('correction for R-' + u + ': "' + k + '" is not a field you can change on this tag'); }
+        for (const k of Object.keys(f)) if ((k !== 'include' && !(k in window.Kavach.decode(t.page_x, t.page_y))) || ['uid', 'type', 'dup'].includes(k)) { kv.needs = ['a correction field that R-' + u + ' has ("' + k + '" is not)']; throw new Error('correction for R-' + u + ': "' + k + '" is not a field you can change on this tag'); }
       }
       kv.result = result; kv.byUid = new Map();
       for (const r of result.tags) { const e = kv.byUid.get(r.uid) || {}; e[r.kind] = r; kv.byUid.set(r.uid, e); }
-      // a tag the calculation left out until something is entered for it (a gate that is not on this drawing)
+      // a tag the calculation left out until something is entered for it (a gate that is not on this drawing), and the
+      // tags it could not calculate at all (an unknown symbol, no location text): their page x / page y are missing
       kv.needs = result.warnings.filter(w => w.uid && /\bEnter\b[\s\S]*\bcorrection\b/i.test(w.message))
         .map(w => 'R-' + w.uid + ': ' + w.message.replace(/;?\s*tag left out\.?/i, '').replace(/\s*Enter\s+([a-z_]+)[\s\S]*$/i, ' (enter $1 as a correction)'));
+      for (const u of result.skipped || []) {
+        if (kv.needs.some(n => n.startsWith('R-' + u + ':'))) continue;
+        const w = result.warnings.find(q => q.uid === u);
+        kv.needs.push('R-' + u + ': not calculated' + (w ? ' (' + w.message.replace(/;?\s*TAG NOT CALCULATED\.?/i, '') + ')' : '') + ': correct the drawing, or add a TD workbook that lists it');
+      }
       kv.state = 'ok'; kv.error = '';
     } catch (e) { kv.state = 'error'; kv.error = e && e.message ? e.message.replace(/\.$/, '') : String(e); kv.result = kv.byUid = null; }
   }
@@ -2027,7 +2043,8 @@
     const idInputs = stations.map(n => { const v = kvSet.ids[n] ?? kvAuto(doc, n); return [n, el('input', { type: 'text', inputMode: 'numeric', value: v === undefined ? '' : String(v), placeholder: 'needed: 1 to 65535' })]; });
     const pick = (opts, v) => { const s = el('select'); for (const [val, t] of opts) s.append(el('option', { value: String(val), textContent: t, selected: +val === +v })); return s; };
     const gate = pick([[0, 'Manned'], [1, 'Unmanned']], kvSet.gate_type), whistle = pick([[1, 'Yes'], [0, 'No']], kvSet.whistle), wtype = pick([[0, 'Distance'], [1, 'Time']], kvSet.whistle_type);
-    const fixes = el('textarea', { value: (kv.sig && kvSet.fixes[kv.sig]) || '', placeholder: '832 gate_alpha 0', spellcheck: false, rows: 4 });
+    const tie = el('select'); for (const [v, t] of [['upper', 'Upper line'], ['lower', 'Lower line']]) tie.append(el('option', { value: v, textContent: t, selected: (kvSet.adjacent_tie || 'upper') === v }));
+    const fixes = el('textarea', { value: (kv.sig && kvSet.fixes[kv.sig]) || '', placeholder: '832 gate_alpha 0\n586 include 1', spellcheck: false, rows: 4 });
     const warnList = el('ul', { className: 'pd-kv-warns' });
     const showResult = () => {
       const st = kvStatus();
@@ -2046,10 +2063,11 @@
         el('section', {}, el('h3', { textContent: 'Station IDs' }), field('This drawing is for', homeSel),
           ...idInputs.map(([n, i]) => field(n + ' station ID', i, { entered: 'entered', drawing: 'from the drawing', known: 'known' }[kvFrom(doc, n)] || 'needed')),
           el('p', { className: 'pd-kv-note', textContent: 'The stations are those named in COMM. ENTRY / EXIT boxes on the drawing. An ID written on the drawing (ID-nnnnn) is used unless you enter another; IDs you enter are remembered on this computer.' })),
-        el('section', {}, el('h3', { textContent: 'Gate tags' }), field('Gate type', gate), field('Auto whistling', whistle), field('Whistling type', wtype),
-          el('p', { className: 'pd-kv-note', textContent: 'These are not on the drawing. They apply to every gate tag.' })),
+        el('section', {}, el('h3', { textContent: 'Gate tags and adjacent lines' }), field('Gate type', gate), field('Auto whistling', whistle), field('Whistling type', wtype),
+          field('Adjacent lines equally near: write first', tie),
+          el('p', { className: 'pd-kv-note', textContent: 'These are not on the drawing. The gate settings apply to every gate tag.' })),
         el('section', { className: 'pd-kv-wide' }, el('h3', { textContent: 'Corrections' }), fixes,
-          el('p', { className: 'pd-kv-note', textContent: 'One per line: tag number, field, value (field names as in the TD workbook columns, for example gate_alpha, gate_id, placement, adj1). A correction replaces what was read from the drawing; the duplicate follows it.' })),
+          el('p', { className: 'pd-kv-note', textContent: 'One per line: tag number, field, value (field names as in the TD workbook columns, for example gate_alpha, gate_id, placement, adj1). A correction replaces what was read from the drawing; the duplicate follows it. To put a tag that lies beyond the border into the TD workbook export, write its number and include 1; to leave a tag out of it, include 0. Corrections are remembered on this computer for this drawing.' })),
         el('section', { className: 'pd-kv-wide' }, el('h3', { textContent: 'Result' }), msg, warnList));
     } else body.append(msg);
     const save = el('button', { type: 'button', className: 'pd-kv-save', textContent: 'Save and calculate' });
@@ -2061,7 +2079,7 @@
         kvSet.ids[n] = +v;
       }
       kvSet.home[kv.sig] = homeSel.value; kvSet.fixes[kv.sig] = fixes.value.trim();
-      kvSet.gate_type = +gate.value; kvSet.whistle = +whistle.value; kvSet.whistle_type = +wtype.value;
+      kvSet.gate_type = +gate.value; kvSet.whistle = +whistle.value; kvSet.whistle_type = +wtype.value; kvSet.adjacent_tie = tie.value;
       kvKeep(); kvRun(); bumpApp(); showResult();
     });
     dialog.append(el('header', {}, el('h2', { textContent: 'Manual TD · page x / page y worked out from the layout' }), close), body, el('footer', {}, save));
@@ -2087,8 +2105,11 @@
     if (kv.state !== 'ok') throw new Error('The TD workbook could not be made: ' + kv.error + '. Check Manual TD');
     if (!window.PumpedTD) throw new Error('The TD workbook writer is not loaded');
     const d = new Date(), dd = String(d.getDate()).padStart(2, '0') + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + d.getFullYear();
-    const home = kv.cfg.station, base = String(fileName || '').replace(/\.[^.]+$/, '');
-    const { blob, counts } = window.PumpedTD.build(kv.result, { stationName: home, code: home, stationId: kv.cfg.station_ids[home], stationIds: kv.cfg.station_ids,
+    const home = kv.cfg.station, base = String(fileName || '').replace(/\.[^.]+$/, ''), fx = kv.cfg.overrides || {};
+    const inBook = t => !!(tdData && (t.kind === 'main' ? tdData.map : tdData.dupMap).has(String(t.uid)));
+    const saved = t => (fx[t.uid] && fx[t.uid].include !== undefined ? fx[t.uid].include > 0 : t.own !== false || inBook(t));
+    const left = [...new Set(kv.result.tags.filter(t => !saved(t)).map(t => t.uid))].sort((a, b) => a - b);
+    const { blob, counts } = window.PumpedTD.build({ ...kv.result, tags: kv.result.tags.filter(saved) }, { left, stationName: home, code: home, stationId: kv.cfg.station_ids[home], stationIds: kv.cfg.station_ids,
       drawing: kv.doc.title || base, file: fileName, date: dd, warnings: kv.result.warnings });
     return { name: 'TD_' + String(home).replace(/[\\/:*?"<>|\s]+/g, '_') + '_' + dd + '.xlsx', blob, counts };
   }
@@ -2352,7 +2373,7 @@
         const obj = v => (v && typeof v === 'object' && !Array.isArray(v) ? v : {}), ids = v => (Array.isArray(v) ? v.filter(id => /^T\d+$/.test(id)) : []);
         let workbook = null, data = null;
         if (state.tdWorkbook && state.tdWorkbook.blob) {
-          try { workbook = new File([state.tdWorkbook.blob], state.tdWorkbook.name || 'TD workbook.xlsx'); data = await readTagData(workbook); } catch (e) { workbook = data = null; }
+          try { workbook = new File([state.tdWorkbook.blob], state.tdWorkbook.name || 'TD workbook.xlsx'); data = await readTd(workbook); } catch (e) { workbook = data = null; }
         }
         asOn = true;
         return {
@@ -2406,7 +2427,7 @@
       let bytes;
       try { bytes = Uint8Array.from(atob(encoded), char => char.charCodeAt(0)); } catch (e) { throw invalid(); }
       workbook = new File([bytes], name);
-      data = await readTagData(workbook);
+      data = await readTd(workbook);
     }
     return { ...project, workbook, data };
   }
@@ -2422,7 +2443,7 @@
     zipFiles,    // [{ name, text }] -> .zip Blob (Export all)
     loadTagData: async file => {
       const request = ++tdRequest;
-      const data = await readTagData(file);
+      const data = await readTd(file);
       const book = await tdReadBook(file);
       if (request === tdRequest) { tdData = data; tdFile = file; tdBook = book; bumpApp(); }
       return data;
